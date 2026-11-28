@@ -3,13 +3,15 @@ import test from 'node:test'
 
 process.env.DATABASE_URL = ''
 process.env.PLATFORM_SUPER_ADMIN_EMAILS = 'developer@example.com'
-process.env.PLATFORM_DEVELOPER_EMAILS = 'developer@example.com'
+process.env.PLATFORM_DEVELOPER_EMAILS = ''
 
 const {
   canUseSubscriptionRequest,
   effectiveSubscriptionForEntitlement,
   entitlementFromSubscription,
   isPlatformDeveloper,
+  resolveTenantEntitlement,
+  assertTenantRequestEntitlement,
   subscriptionAccessFromEntitlement,
   subscriptionFeatureForRequest,
   subscriptionCancellationDeadline,
@@ -121,10 +123,18 @@ test('Agent e bloqueado pelo resolvedor central, independentemente da rota do fr
   assert.equal(subscriptionFeatureForRequest({ method: 'POST', pathname: '/api/orders' }), 'coreOperations')
 })
 
-test('desenvolvedor configurado possui acesso completo sem liberar outros superadmins', () => {
+test('somente administrador da lista configurada recebe acesso individual', async () => {
   assert.equal(isPlatformDeveloper({ platformRole: 'platform_super_admin', email: 'developer@example.com' }), true)
   assert.equal(isPlatformDeveloper({ platformRole: 'platform_super_admin', email: 'outro@example.com' }), false)
   assert.equal(isPlatformDeveloper({ platformRole: '', email: 'developer@example.com' }), false)
+  const admin = { platformRole: 'platform_super_admin', email: 'DEVELOPER@example.com' }
+  const access = await resolveTenantEntitlement('tenant-a', null, admin)
+  assert.equal(access.status, 'developer')
+  assert.deepEqual(access.limits, {})
+  assert.equal(supportsSubscriptionFeature(access, 'advancedReports'), true)
+  assert.equal(supportsSubscriptionFeature(access, 'agent'), true)
+  assert.equal((await assertTenantRequestEntitlement({ tenantId: 'tenant-a', method: 'POST', pathname: '/api/orders', user: admin })).status, 'developer')
+  assert.notEqual((await resolveTenantEntitlement('tenant-a', null, { platformRole: '', email: 'member@example.com' })).status, 'developer')
 })
 
 test('watchdog apenas encerra carencia e nunca usa vencimento local para cobrar', () => {

@@ -231,3 +231,27 @@ h1, h2, h3, .admin-logo strong, .metrics-grid strong, .company-summary strong, .
   .admin-sidebar { transition: none; }
 }
 .admin-logo img { object-fit: contain; }
+
+/* Leitura e navegação compartilhadas por todas as áreas administrativas. */
+.admin-sidebar nav a { font-size: 13px; }
+.admin-user__identity strong, .admin-topbar__context strong { font-size: 13px; }
+.page-heading p, .panel-head p { font-size: 13px; }
+.button, input, select, textarea { font-size: 12px; }
+.table-wrap th { font-size: 11px; }
+.table-wrap td, .table-wrap td strong { font-size: 12px; }
+.table-wrap td small, .table-wrap td code, .feedback, .empty-state { font-size: 11px; }
+.admin-app :is(a, button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid #315dd9;
+  outline-offset: 2px;
+}
+.support-admin-table tbody tr:hover { background: #f7faff; }
+.support-admin-table tbody tr.support-admin-table__new { box-shadow: inset 3px 0 #d28722; }
+.support-admin-table__subject strong, .support-admin-table__subject small { max-width: 30ch; }
+.support-detail__contact-actions .button { display: inline-flex; align-items: center; justify-content: center; min-height: 32px; padding: 6px 10px; font-size: 10px; text-decoration: none; }
+.support-detail__contact > div > small:last-child { margin-top: 8px; line-height: 1.4; }
+@media (max-width: 1000px) {
+  .admin-sidebar nav a { font-size: 0; }
+}
+@media (max-width: 800px) {
+  .admin-sidebar nav a { font-size: 13px; }
+}

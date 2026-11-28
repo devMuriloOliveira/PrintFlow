@@ -148,6 +148,7 @@ export const env = {
     .split(',').map((value) => value.trim().replace(/\/$/, '')).filter(Boolean),
   resendApiKey: process.env.RESEND_API_KEY || '',
   emailFrom: process.env.EMAIL_FROM || '',
+  supportInboxEmail: process.env.SUPPORT_INBOX_EMAIL || '',
   authRequireEmailVerification: process.env.AUTH_REQUIRE_EMAIL_VERIFICATION === 'true',
   authRequireMfaForPrivileged: process.env.AUTH_REQUIRE_MFA_FOR_PRIVILEGED === 'true',
   apiPublicUrl: process.env.API_PUBLIC_URL || '',

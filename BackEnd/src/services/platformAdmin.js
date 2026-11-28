@@ -225,8 +225,8 @@ export const getPlatformTenantDetails = async (tenantId) => {
 export const listPlatformTenantUsers = async (tenantId) => {
   const exists = await query('select 1 from tenants where id = $1 limit 1', [tenantId])
   if (!exists.rowCount) throw new Error('Empresa nao encontrada.')
-  const result = await query(`select id, name, role, status, created_at, updated_at from users where tenant_id = $1 order by status asc, name asc`, [tenantId])
-  return result.rows.map((row) => ({ id: String(row.id), name: decryptField(row.name), role: row.role, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at }))
+  const result = await query(`select id, name, email, role, status, created_at, updated_at from users where tenant_id = $1 order by status asc, name asc`, [tenantId])
+  return result.rows.map((row) => ({ id: String(row.id), name: decryptField(row.name), role: row.role, status: row.status, developerAccess: row.status === 'active' && row.role === 'platform_super_admin' && env.platformSuperAdminEmails.includes(String(decryptField(row.email) || '').trim().toLowerCase()), createdAt: row.created_at, updatedAt: row.updated_at }))
 }
 
 export const listPlatformTenantSubscriptionEvents = async (tenantId, limit = 100) => {

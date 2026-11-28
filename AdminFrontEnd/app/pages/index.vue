@@ -8,13 +8,14 @@ const {
 const search = ref('')
 const refreshing = ref(false)
 const partialError = ref('')
+const supportMetricsAvailable = ref(false)
 const slaSaving = ref('')
 const slaError = ref('')
 const slaFeedback = ref('')
 
 const recentRequests = computed(() => {
   const term = search.value.trim().toLowerCase()
-  return requests.value.filter(request => !term || `${request.id} ${request.subject || ''} ${request.reason} ${tenantFor(request.tenantId)?.name || ''}`.toLowerCase().includes(term)).slice(0, 5)
+  return requests.value.filter(request => !term || `${request.id} ${request.protocolNumber || ''} ${request.subject || ''} ${request.reason} ${tenantFor(request.tenantId)?.name || ''}`.toLowerCase().includes(term)).slice(0, 5)
 })
 const operatingRates = computed(() => {
   if (!overview.value) return []
@@ -25,14 +26,14 @@ const operatingRates = computed(() => {
   ].map(item => ({ ...item, percentage: item.total ? Math.min(100, Math.round(item.value / item.total * 100)) : 0 }))
 })
 const attentionItems = computed(() => [
-  { label: 'Atendimentos em aberto', value: supportMetrics.value?.open ?? activeRequests.value.length, to: '/solicitacoes', tone: 'blue' },
-  { label: 'Atendimentos em atraso', value: supportMetrics.value?.overdue ?? 0, to: '/solicitacoes', tone: 'orange' },
+  { label: 'Atendimentos em aberto', value: supportMetricsAvailable.value ? supportMetrics.value?.open ?? '—' : '—', to: '/solicitacoes', tone: 'blue' },
+  { label: 'Atendimentos em atraso', value: supportMetricsAvailable.value ? supportMetrics.value?.overdue ?? '—' : '—', to: '/solicitacoes', tone: 'orange' },
   { label: 'Empresas com cobrança pendente', value: overview.value?.paymentAttention ?? 0, to: '/empresas', tone: 'orange' },
-  { label: 'LGPD fora do prazo', value: supportMetrics.value?.lgpd.overdue ?? 0, to: '/solicitacoes', tone: 'red' }
+  { label: 'LGPD fora do prazo', value: supportMetricsAvailable.value ? supportMetrics.value?.lgpd.overdue ?? '—' : '—', to: '/solicitacoes', tone: 'red' }
 ])
 const primaryMetrics = computed(() => [
   { label: 'Empresas na plataforma', value: overview.value?.tenants ?? 0, note: `${overview.value?.activeTenants ?? 0} ativas`, icon: 'companies', to: '/empresas' },
-  { label: 'Atendimentos abertos', value: supportMetrics.value?.open ?? activeRequests.value.length, note: `${supportMetrics.value?.waitingInternal ?? 0} aguardando equipe`, icon: 'support', to: '/solicitacoes' },
+  { label: 'Atendimentos abertos', value: supportMetricsAvailable.value ? supportMetrics.value?.open ?? '—' : '—', note: supportMetricsAvailable.value ? `${supportMetrics.value?.waitingInternal ?? 0} aguardando equipe` : 'Dados indisponíveis', icon: 'support', to: '/solicitacoes' },
   { label: 'Usuários ativos', value: tenants.value.reduce((sum, tenant) => sum + tenant.activeUsers, 0), note: 'Nas empresas desta página', icon: 'overview', to: '/empresas' },
   { label: 'Agents online', value: overview.value?.onlineAgents ?? 0, note: `De ${overview.value?.agents ?? 0} pareados`, icon: 'reports', to: '/empresas' }
 ])
@@ -53,11 +54,15 @@ const refresh = async () => {
   refreshing.value = true
   slaError.value = ''
   partialError.value = ''
+  supportMetricsAvailable.value = false
   try {
     if (!await load({ overview: true, tenants: true, requests: true }, true)) return
     const [metrics, rules] = await Promise.allSettled([loadSupportMetrics(true), loadSupportSlaRules(true)])
-    if (metrics.status === 'rejected') partialError.value = 'Não foi possível atualizar as métricas de suporte.'
-    if (rules.status === 'rejected') partialError.value = 'Não foi possível atualizar as regras de SLA.'
+    supportMetricsAvailable.value = metrics.status === 'fulfilled'
+    const failed = []
+    if (metrics.status === 'rejected') failed.push('métricas de suporte')
+    if (rules.status === 'rejected') failed.push('regras de SLA')
+    if (failed.length) partialError.value = `Não foi possível atualizar: ${failed.join(' e ')}.`
   } finally { refreshing.value = false }
 }
 const saveSlaRule = async (rule: SupportSlaRule) => {
@@ -81,7 +86,7 @@ onMounted(() => void refresh())
 </script>
 
 <template>
-  <AdminShell v-model:search="search" searchable title="Central da plataforma" subtitle="Acompanhe a operação e priorize o que precisa de atenção." :request-count="activeRequests.length">
+  <AdminShell v-model:search="search" searchable search-label="Buscar nos chamados carregados..." title="Central da plataforma" subtitle="Acompanhe a operação e priorize o que precisa de atenção." :request-count="activeRequests.length">
     <template #actions><button class="button button--quiet" type="button" :disabled="refreshing" @click="refresh"><AdminIcon name="refresh" :size="16" />{{ refreshing ? 'Atualizando...' : 'Atualizar dados' }}</button></template>
     <p v-if="error" class="feedback feedback--error" role="alert">{{ error }}</p>
     <p v-if="partialError" class="feedback feedback--error" role="alert">{{ partialError }}</p>
@@ -125,7 +130,7 @@ onMounted(() => void refresh())
         </div>
       </section>
 
-      <section v-if="supportMetrics" class="dashboard-columns dashboard-columns--balanced">
+      <section v-if="supportMetrics && supportMetricsAvailable" class="dashboard-columns dashboard-columns--balanced">
         <article class="panel"><div class="panel-head"><div><span class="section-kicker">SUPORTE</span><h2>Desempenho da equipe</h2><p>Tempos médios dos atendimentos comerciais.</p></div></div>
           <div class="dashboard-stat-list"><div><span>Primeira resposta</span><strong>{{ Math.round(supportMetrics.averageFirstResponseMinutes) }} min</strong></div><div><span>Resolução</span><strong>{{ Math.round(supportMetrics.averageResolutionMinutes) }} min</strong></div><div><span>Reabertos</span><strong>{{ supportMetrics.reopened }}</strong></div></div>
         </article>

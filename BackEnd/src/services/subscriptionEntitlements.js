@@ -24,7 +24,7 @@ const developerEntitlement = () => ({
 })
 
 export const isPlatformDeveloper = (user) =>
-  Boolean(user?.platformRole === 'platform_super_admin' && env.platformDeveloperEmails.includes(String(user.email || '').trim().toLowerCase()))
+  Boolean(user?.platformRole === 'platform_super_admin' && env.platformSuperAdminEmails.includes(String(user.email || '').trim().toLowerCase()))
 
 const numberLimit = (value) => {
   const parsed = Number(value)

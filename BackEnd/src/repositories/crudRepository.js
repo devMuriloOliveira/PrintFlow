@@ -70,7 +70,7 @@ const syncPrinterAgentLink = async (
   )
 }
 
-const findOrCreateClientId = async (client, tenantId, name) => {
+const findOrCreateClientId = async (client, tenantId, name, actor = null) => {
   const cleanName = textOrNull(name)
   if (!cleanName) return null
 
@@ -80,7 +80,7 @@ const findOrCreateClientId = async (client, tenantId, name) => {
   )
   if (existing.rows[0]) return { id: existing.rows[0].id, created: false }
 
-  await assertTenantResourceLimit(client, tenantId, 'clients')
+  await assertTenantResourceLimit(client, tenantId, 'clients', { actor })
 
   const created = await client.query(
     `insert into clients (tenant_id, name, name_hash, email, phone)
@@ -318,11 +318,11 @@ const configFor = (resource) => {
   return config
 }
 
-const writePatch = async (client, tenantId, resource, item, id = null) => {
+const writePatch = async (client, tenantId, resource, item, id = null, actor = null) => {
   const config = configFor(resource)
-  if (!id && ['printers', 'clients', 'filaments', 'goals'].includes(resource)) await assertTenantResourceLimit(client, tenantId, resource)
+  if (!id && ['printers', 'clients', 'filaments', 'goals'].includes(resource)) await assertTenantResourceLimit(client, tenantId, resource, { actor })
   if (config.create && !id) {
-    const created = await config.create(tenantId, item)
+    const created = await config.create(tenantId, item, { actor })
     return { id: created.id, changedFields: safeChangedFields({}, item) }
   }
 
@@ -330,13 +330,13 @@ const writePatch = async (client, tenantId, resource, item, id = null) => {
   const relatedCreated = []
   if (resource === 'orders') {
     const existingOrder = await client.query('select id from orders where tenant_id = $1 and external_id = $2 limit 1', [tenantId, values.external_id])
-    if (!existingOrder.rowCount) await assertTenantResourceLimit(client, tenantId, 'ordersMonthly')
+    if (!existingOrder.rowCount) await assertTenantResourceLimit(client, tenantId, 'ordersMonthly', { actor })
     let clientReference = null
     if (item.clientId) {
       const selectedClient = await client.query('select id from clients where tenant_id = $1 and id = $2 limit 1', [tenantId, idOrNull(item.clientId)])
       clientReference = selectedClient.rows[0] ? { id: selectedClient.rows[0].id, created: false } : null
     } else {
-      clientReference = await findOrCreateClientId(client, tenantId, item.client)
+      clientReference = await findOrCreateClientId(client, tenantId, item.client, actor)
     }
     const isDirect = values.sales_channel === 'direct'
     const marketplaceReference = isDirect ? null : await findOrCreateMarketplaceId(client, tenantId, item.marketplace)
@@ -397,7 +397,7 @@ const writeRelatedAudits = async (client, tenantId, audit, relatedCreated) => {
 export const createResource = async (tenantId, resource, item, audit = null) => {
   await withTenant(tenantId, async (client) => {
     await client.query('insert into tenants (id, name) values ($1, $1) on conflict (id) do nothing', [tenantId])
-    const result = await writePatch(client, tenantId, resource, item)
+    const result = await writePatch(client, tenantId, resource, item, null, audit?.actor)
     if (resource === 'orders') {
       const order = await client.query(
         'select id, product_id, quantity, product_name from orders where tenant_id = $1 and id = $2',
@@ -436,7 +436,7 @@ export const createExpenseInstallments = async (tenantId, expense, count, audit 
 
 export const updateResource = async (tenantId, resource, id, item, audit = null) => {
   await withTenant(tenantId, async (client) => {
-    const result = await writePatch(client, tenantId, resource, item, id)
+    const result = await writePatch(client, tenantId, resource, item, id, audit?.actor)
     await writeResourceAudit(client, tenantId, { ...audit, operation: 'updated' }, resource, result.id, result.changedFields)
     await writeRelatedAudits(client, tenantId, audit, result.relatedCreated)
   })

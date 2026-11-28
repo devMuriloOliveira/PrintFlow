@@ -3363,6 +3363,11 @@ export const migrate =
     // ÍNDICES + RLS DAS TABELAS DE TENANT
     // ==================================================
 
+    // Autoria individual para a isencao comercial de desenvolvimento do Agent.
+    // NULL preserva o comportamento dos codigos/comandos legados, sem inferir autor.
+    await query(`alter table agent_pairing_codes add column if not exists issuer_user_id text`)
+    await query(`alter table agent_commands add column if not exists requested_by_user_id text`)
+
     for (
       const table
       of tenantTables

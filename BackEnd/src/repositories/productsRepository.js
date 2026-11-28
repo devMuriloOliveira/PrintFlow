@@ -81,7 +81,7 @@ export const createProduct = async (tenantId, product, audit = null) => {
     )
 
     const existing = await client.query('select id from products where tenant_id = $1 and sku = $2 limit 1', [tenantId, product.sku])
-    if (!existing.rowCount) await assertTenantResourceLimit(client, tenantId, 'products')
+    if (!existing.rowCount) await assertTenantResourceLimit(client, tenantId, 'products', { actor: audit?.actor })
     const created = await client.query(
     `insert into products (
       tenant_id, name, subtitle, sku, category, description, printer_id, printer, price, weight, print_time,

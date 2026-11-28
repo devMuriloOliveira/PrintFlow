@@ -58,6 +58,7 @@ import {
   unsupportedAgentVersionPayload
 } from '../services/agentVersionPolicy.js'
 import { claimAgentPairingCode } from '../services/agentPairingCode.js'
+import { findAgentDeveloper, selectPendingAgentCommand, claimPendingAgentCommand } from '../services/agentDeveloperAccess.js'
 import {
   decryptPrinterConnectionOptions,
   encryptPrinterConnectionOptions,
@@ -266,18 +267,21 @@ export const handleAgentPairingCodeCreate =
         insert into agent_pairing_codes (
           tenant_id,
           code_hash,
-          expires_at
+          expires_at,
+          issuer_user_id
         )
         values (
           $1,
           $2,
-          $3
+          $3,
+          $4
         )
       `,
       [
         user.tenantId,
         codeHash,
-        expiresAt
+        expiresAt,
+        String(user.id)
       ]
     )
 
@@ -385,7 +389,8 @@ export const handleAgentPair =
             id,
             tenant_id,
             expires_at,
-            used_at
+            used_at,
+            issuer_user_id
           from agent_pairing_codes
           where code_hash = $1
           limit 1
@@ -439,8 +444,10 @@ export const handleAgentPair =
       )
     }
 
-    const entitlement = await resolveTenantEntitlement(pairing.tenant_id)
-    if (!supportsSubscriptionFeature(entitlement, 'agent')) {
+    const developer = await withTenant(pairing.tenant_id, client => findAgentDeveloper(client.query.bind(client), pairing.tenant_id, pairing.issuer_user_id))
+    const companyEntitlement = await resolveTenantEntitlement(pairing.tenant_id)
+    const companyAccess = supportsSubscriptionFeature(companyEntitlement, 'agent')
+    if (!companyAccess && !developer) {
       return sendJson(res, 403, { error: 'O Fila Agent esta disponivel apenas no plano PRO.' })
     }
 
@@ -454,14 +461,15 @@ export const handleAgentPair =
         assertTenantResourceLimit(
           client,
           pairing.tenant_id,
-          'agents'
+          'agents',
+          { actor: developer }
         )
     )
 
     // A transicao unused -> used precisa ser atomica. A leitura anterior e
-    // apenas informativa; somente uma requisicao concorrente pode obter esta
-    // linha e continuar o pareamento.
-    const pairingClaimed = await claimAgentPairingCode(query, pairing.id)
+    // apenas informativa; a confirmacao tambem revalida o emissor quando o
+    // plano da empresa nao inclui Agent.
+    const pairingClaimed = await claimAgentPairingCode(pairing, companyAccess)
 
     if (!pairingClaimed) {
       return sendJson(res, 409, {
@@ -1631,14 +1639,16 @@ export const handleAgentDiscoverCreate =
             agent_id,
             command,
             payload,
-            status
+            status,
+            requested_by_user_id
           )
           values (
             $1,
             $2,
             'discover_printers',
             '{}'::jsonb,
-            'pending'
+            'pending',
+            $3
           )
 
           returning
@@ -1649,7 +1659,8 @@ export const handleAgentDiscoverCreate =
         `,
         [
           user.tenantId,
-          agent.id
+          agent.id,
+          String(user.id)
         ]
       )
 
@@ -1790,12 +1801,10 @@ export const handleAgentCommandsPending =
       )
     }
 
-    // O pareamento e o heartbeat permanecem para permitir retomada futura,
-    // mas nenhum comando novo e entregue sem entitlement PRO.
+    // A isencao individual e validada por autor na selecao e na reivindicacao.
+    // Codigos/comandos legados sem autor continuam sujeitos ao plano da empresa.
     const entitlement = await resolveTenantEntitlement(agent.tenant_id)
-    if (!supportsSubscriptionFeature(entitlement, 'agent')) {
-      return sendJson(res, 200, { command: null })
-    }
+    const companyAgentAccess = supportsSubscriptionFeature(entitlement, 'agent')
 
     // ==================================================
     // EXPIRAR COMANDOS TRAVADOS
@@ -1842,27 +1851,7 @@ export const handleAgentCommandsPending =
     // ==================================================
 
     const commandResult =
-      await query(
-        `
-          select
-            id,
-            command,
-            payload,
-            status,
-            created_at
-          from agent_commands
-          where agent_id = $1
-            and tenant_id = $2
-            and status = 'pending'
-          order by
-            created_at asc
-          limit 1
-        `,
-        [
-          agent.id,
-          agent.tenant_id
-        ]
-      )
+      await selectPendingAgentCommand(agent, companyAgentAccess)
 
     const command =
       commandResult
@@ -1908,48 +1897,7 @@ export const handleAgentCommandsPending =
     // ==================================================
 
     const claimCommandResult =
-      await query(
-      `
-        update agent_commands
-        set
-          status =
-            'running',
-
-          started_at =
-            now(),
-
-          accepted_at =
-            coalesce(accepted_at, now()),
-
-          lease_expires_at =
-            now() + interval '3 minutes',
-
-          attempt =
-            coalesce(attempt, 0) + 1,
-
-          payload =
-            $2::jsonb
-
-        where id = $1
-          and agent_id = $3
-          and tenant_id = $4
-          and status = 'pending'
-
-        returning
-          id
-      `,
-      [
-        command.id,
-
-        JSON.stringify(
-          payloadForStorage
-        ),
-
-        agent.id,
-
-        agent.tenant_id
-      ]
-    )
+      await claimPendingAgentCommand(agent, command.id, payloadForStorage, companyAgentAccess)
 
     /*
      * Outro processo do mesmo Agent pode ter vencido a
@@ -3825,14 +3773,16 @@ export const handleAgentConnectPrinterCreate =
             agent_id,
             command,
             payload,
-            status
+            status,
+            requested_by_user_id
           )
           values (
             $1,
             $2,
             'connect_printer',
             $3::jsonb,
-            'pending'
+            'pending',
+            $4
           )
 
           returning
@@ -3847,7 +3797,8 @@ export const handleAgentConnectPrinterCreate =
 
           JSON.stringify(
             payload
-          )
+          ),
+          String(user.id)
         ]
       )
 
@@ -4166,7 +4117,8 @@ export const handleAgentPrinterStatusCreate =
             agent_id,
             command,
             payload,
-            status
+            status,
+            requested_by_user_id
           )
 
           values (
@@ -4174,7 +4126,8 @@ export const handleAgentPrinterStatusCreate =
             $2,
             'printer_status',
             $3::jsonb,
-            'pending'
+            'pending',
+            $4
           )
 
           returning
@@ -4189,7 +4142,8 @@ export const handleAgentPrinterStatusCreate =
 
           JSON.stringify(
             payload
-          )
+          ),
+          String(user.id)
         ]
       )
 
@@ -4947,7 +4901,8 @@ export const handleAgentPrinterControlCreate =
                   agent_id,
                   command,
                   payload,
-                  status
+                  status,
+                  requested_by_user_id
                 )
 
                 values (
@@ -4955,7 +4910,8 @@ export const handleAgentPrinterControlCreate =
                   $2,
                   $3,
                   $4::jsonb,
-                  'pending'
+                  'pending',
+                  $5
                 )
 
                 returning
@@ -4971,7 +4927,8 @@ export const handleAgentPrinterControlCreate =
 
                 JSON.stringify(
                   payload
-                )
+                ),
+                String(user.id)
               ]
             )
           }

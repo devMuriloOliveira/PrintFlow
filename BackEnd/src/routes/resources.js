@@ -152,7 +152,7 @@ const localId = () => String(Date.now() + Math.floor(Math.random() * 1000))
 const itemMatchesId = (item, id) => String(item.dbId || item.id) === String(id)
 const auditActor = async (req) => {
   const user = await getAuthUser(req)
-  return user ? { actorId: user.id, actorType: 'user' } : null
+  return user ? { actorId: user.id, actorType: 'user', actor: user } : null
 }
 
 const createLocalResource = (tenantId, resource, payload) => {

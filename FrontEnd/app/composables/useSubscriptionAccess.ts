@@ -5,7 +5,7 @@ export const useSubscriptionAccess = () => {
   const loading = useState('subscription-access-loading', () => false)
   const loaded = useState('subscription-access-loaded', () => false)
   const error = useState<string | null>('subscription-access-error', () => null)
-  const isDeveloper = computed(() => auth.user.value?.platformRole === 'platform_super_admin' || auth.user.value?.role === 'platform_super_admin')
+  const isDeveloper = computed(() => access.value?.status === 'developer')
   const isFree = computed(() => access.value?.planCode === 'free')
   const isLimitReached = (resource: string) => {
     const usage = access.value?.usage?.[resource]
@@ -26,7 +26,7 @@ export const useSubscriptionAccess = () => {
       })
       return load(true)
     }
-    if (loaded.value || !auth.user.value || isDeveloper.value) return
+    if (loaded.value || !auth.user.value) return
     loading.value = true
     error.value = null
     try {

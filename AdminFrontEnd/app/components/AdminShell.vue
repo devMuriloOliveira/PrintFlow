@@ -1,5 +1,5 @@
 <script setup lang="ts">
-defineProps<{ title: string; subtitle: string; requestCount?: number; searchable?: boolean }>()
+defineProps<{ title: string; subtitle: string; requestCount?: number; searchable?: boolean; searchLabel?: string }>()
 const search = defineModel<string>('search', { default: '' })
 const session = useAdminSession()
 const { clearWorkspace, notifications, loadNotifications, markNotificationRead } = usePlatformAdminWorkspace()
@@ -50,7 +50,7 @@ const logout = async () => {
       <nav aria-label="Navegação principal">
         <div v-for="group in nav" :key="group.label" class="nav-section">
           <span class="nav-section__title">{{ group.label }}</span>
-          <NuxtLink v-for="item in group.items" :key="item.to" :to="item.to" :class="{ active: isActive(item.to) }" :aria-current="isActive(item.to) ? 'page' : undefined">
+          <NuxtLink v-for="item in group.items" :key="item.to" :to="item.to" :title="item.label" :aria-label="item.label" :class="{ active: isActive(item.to) }" :aria-current="isActive(item.to) ? 'page' : undefined">
             <AdminIcon :name="item.icon" :size="19" />
             <span>{{ item.label }}</span>
             <span v-if="item.to === '/solicitacoes' && requestCount" class="nav-count" title="Solicitações carregadas nesta consulta">{{ requestCount }}</span>
@@ -63,7 +63,7 @@ const logout = async () => {
       <header class="admin-topbar">
         <div class="admin-topbar__start">
           <button class="admin-menu-toggle" type="button" :aria-expanded="mobileMenuOpen" aria-label="Abrir navegação" @click="mobileMenuOpen = !mobileMenuOpen"><AdminIcon name="menu" :size="21" /></button>
-          <label v-if="searchable" class="top-search"><AdminIcon name="search" :size="18" /><input v-model="search" :aria-label="`Buscar em ${title}`" :placeholder="`Buscar em ${title.toLowerCase()}...`"></label>
+          <label v-if="searchable" class="top-search"><AdminIcon name="search" :size="18" /><input v-model="search" :aria-label="searchLabel || `Buscar em ${title}`" :placeholder="searchLabel || `Buscar em ${title.toLowerCase()}...`"></label>
           <div v-else class="admin-topbar__context"><span>ADMINISTRAÇÃO</span><strong>{{ title }}</strong></div>
         </div>
         <div class="admin-user">
