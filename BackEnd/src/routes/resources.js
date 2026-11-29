@@ -5,8 +5,8 @@ import { getAuthUser } from './auth.js'
 import { readJsonBody, readRawBody } from '../http/body.js'
 import { sendBuffer, sendJson } from '../http/response.js'
 import { createProduct, listProducts } from '../repositories/productsRepository.js'
-import { getOrdersSummary, listOrdersPage, listResource, loadAppData } from '../repositories/appDataRepository.js'
-import { buildDashboardSummary, getDashboardSummary } from '../repositories/dashboardRepository.js'
+import { getOrdersSummary, listOrdersPage, listResource, loadAppData, normalizeOrdersPeriod } from '../repositories/appDataRepository.js'
+import { buildDashboardSummary, getDashboardSummary, normalizeDashboardPeriod } from '../repositories/dashboardRepository.js'
 import { listFinancialHistory } from '../repositories/financialHistoryRepository.js'
 import { createFilamentMovement, listFilamentMovements, createProductMovement, createProductMovementWithClient, listProductMovements, listInventoryOverview } from '../repositories/inventoryRepository.js'
 import { listPendingProductionMaterial, reconcilePendingProductionMaterial } from '../services/productionInventory.js'
@@ -33,15 +33,39 @@ const readResource = (resource) => async (req) => {
   return hasDatabase ? listResource(tenantId, resource) : getTenantData(tenantId)[resource]
 }
 
+const readOrdersPeriod = (url) => {
+  if (['year', 'months'].some((key) => url.searchParams.getAll(key).length > 1) || url.searchParams.has('month')) throw new Error('Periodo de vendas invalido. Informe year e months uma unica vez.')
+  return normalizeOrdersPeriod({ year: url.searchParams.get('year'), months: url.searchParams.get('months') })
+}
+
+const orderCalendarDate = (value) => {
+  const raw = String(value || '')
+  const local = raw.match(/^(\d{2})\/(\d{2})\/(\d{4})$/)
+  if (local) return `${local[3]}-${local[2]}-${local[1]}`
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw
+  const timestamp = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw) ? raw : `${raw}Z`)
+  return Number.isFinite(timestamp.getTime()) ? timestamp.toISOString().slice(0, 10) : ''
+}
+
+const orderInPeriod = (order, period) => {
+  if (!period) return true
+  const date = orderCalendarDate(order.date)
+  return Number(date.slice(0, 4)) === period.year && period.months.includes(Number(date.slice(5, 7)))
+}
+
 export const readRoutes = {
   '/api/dashboard-summary': async (req) => {
     const tenantId = await getTenantId(req)
-    return hasDatabase ? getDashboardSummary(tenantId) : buildDashboardSummary(getTenantData(tenantId))
+    const url = new URL(req.url, 'http://localhost')
+    if (['year', 'month', 'months'].some((key) => url.searchParams.getAll(key).length > 1) || (url.searchParams.has('month') && url.searchParams.has('months'))) throw new Error('Periodo do dashboard invalido. Informe ano e mes ou meses uma unica vez.')
+    const period = normalizeDashboardPeriod({ year: url.searchParams.get('year'), month: url.searchParams.get('month'), months: url.searchParams.get('months') })
+    return hasDatabase ? getDashboardSummary(tenantId, period) : buildDashboardSummary(getTenantData(tenantId), period)
   },
   '/api/orders/summary': async (req) => {
     const tenantId = await getTenantId(req)
-    if (hasDatabase) return getOrdersSummary(tenantId)
-    const orders = getTenantData(tenantId).orders || []
+    const period = readOrdersPeriod(new URL(req.url, 'http://localhost'))
+    if (hasDatabase) return getOrdersSummary(tenantId, period || {})
+    const orders = (getTenantData(tenantId).orders || []).filter((order) => orderInPeriod(order, period))
     const activeOrders = orders.filter((order) => order.status !== 'Cancelado')
     const cancelledOrders = orders.filter((order) => order.status === 'Cancelado')
     const byStatus = new Map()
@@ -50,7 +74,7 @@ export const readRoutes = {
     for (const order of orders) {
       const status = order.status || 'Sem status'
       byStatus.set(status, (byStatus.get(status) || 0) + 1)
-      const key = String(order.date || '').includes('/') ? String(order.date).split('/').reverse().join('-') : String(order.date || '').slice(0, 10)
+      const key = period ? orderCalendarDate(order.date) : String(order.date || '').includes('/') ? String(order.date).split('/').reverse().join('-') : String(order.date || '').slice(0, 10)
       const row = daily.get(key) || { key, gross: 0, net: 0, profit: 0, orders: 0, cancelledGross: 0, cancelledOrders: 0 }
       if (status === 'Cancelado') { row.cancelledGross += Number(order.gross || 0); row.cancelledOrders += 1 }
       else {
@@ -80,17 +104,27 @@ export const readRoutes = {
   },
   '/api/orders': async (req) => {
     const url = new URL(req.url, 'http://localhost')
-    const hasPaging = ['limit', 'offset', 'status', 'salesChannel', 'search', 'from', 'to', 'clientId'].some((key) => url.searchParams.has(key))
+    const period = readOrdersPeriod(url)
+    const hasPaging = Boolean(period) || ['limit', 'offset', 'status', 'salesChannel', 'search', 'from', 'to', 'clientId'].some((key) => url.searchParams.has(key))
     const tenantId = await getTenantId(req)
     if (!hasPaging) return hasDatabase ? listResource(tenantId, 'orders') : getTenantData(tenantId).orders
     if (hasDatabase) return listOrdersPage(tenantId, {
       limit: url.searchParams.get('limit'), offset: url.searchParams.get('offset'), status: url.searchParams.get('status'),
       salesChannel: url.searchParams.get('salesChannel'), search: url.searchParams.get('search'), from: url.searchParams.get('from'), to: url.searchParams.get('to')
-      , clientId: url.searchParams.get('clientId')
+      , clientId: url.searchParams.get('clientId'), ...(period || {})
     })
     const all = getTenantData(tenantId).orders || []
     const search = String(url.searchParams.get('search') || '').toLowerCase()
-    const filtered = all.filter((order) => (!url.searchParams.get('status') || String(order.status) === url.searchParams.get('status')) && (!url.searchParams.get('salesChannel') || String(order.salesChannel) === url.searchParams.get('salesChannel')) && (!search || Object.values(order).join(' ').toLowerCase().includes(search)))
+    const filtered = all.filter((order) => {
+      const date = orderCalendarDate(order.date)
+      return orderInPeriod(order, period)
+        && (!url.searchParams.get('status') || String(order.status) === url.searchParams.get('status'))
+        && (!url.searchParams.get('salesChannel') || String(order.salesChannel) === url.searchParams.get('salesChannel'))
+        && (!url.searchParams.get('clientId') || String(order.clientId) === url.searchParams.get('clientId'))
+        && (!url.searchParams.get('from') || date >= url.searchParams.get('from'))
+        && (!url.searchParams.get('to') || (date && date <= url.searchParams.get('to')))
+        && (!search || Object.values(order).join(' ').toLowerCase().includes(search))
+    })
     const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 25)); const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0)
     return { items: filtered.slice(offset, offset + limit), total: filtered.length, limit, offset }
   },

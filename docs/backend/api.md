@@ -36,3 +36,17 @@ Esta é uma visão dos grupos e das rotas principais listadas na documentação 
 ## Evidência e limites
 
 Os contratos são exercitados pelos testes em `BackEnd/test`. Uma rota que passa em teste local ainda requer verificação do ambiente hospedado quando depende de segredo, webhook, OAuth, RLS, storage externo ou serviço de pagamento.
+
+## 2026-11-29 — Período do resumo do Dashboard
+
+`GET /api/dashboard-summary` aceita `year` e `months`, por exemplo `?year=2026&months=1,3,11`. A lista contém de um a doze meses distintos do mesmo ano; `month` continua aceito para um único mês, sem combinar os dois parâmetros. Sem período, o Backend usa o mês atual em UTC. A resposta inclui `period` com ano, primeiro mês e lista ordenada de meses. Parâmetros inválidos ou duplicados retornam erro 400.
+
+Indicadores financeiros, categorias e desempenho de produtos usam os meses escolhidos; as séries mensais usam o ano inteiro. Dados operacionais e metas mantêm seus próprios períodos. Datas de pedidos e despesas usam a data registrada; timestamps de vendas integradas são agrupados por calendário UTC. As consultas permanecem vinculadas ao tenant autenticado e não alteram dados.
+
+Verificações locais: `npm.cmd --prefix BackEnd test` concluiu com 243 testes aprovados e um de restauração ignorado. Teste adicional em PostgreSQL 16 isolado, com dados sintéticos em transação revertida e papel sem superusuário, verificou meses não consecutivos, separação de anos, tenant e virada de mês com fuso. Não foram exercitados produção ou dados reais. Para implantação coordenada, disponibilizar o Backend antes do frontend, pois este valida a presença de `period.months`.
+
+## 2026-11-29 — Período da tela de Vendas
+
+`GET /api/orders` com paginação e `GET /api/orders/summary` aceitam período explícito `year` com quatro dígitos e `months` com lista de meses distintos, por exemplo `?year=2026&months=1,3`. A seleção filtra as vendas antes da paginação e da agregação, nas fontes direta e integrada. Os endpoints sem período mantêm o comportamento anterior para os demais consumidores; a consulta diária com `from` e `to` permanece disponível. Dados de tenant continuam derivados da sessão. Datas das vendas integradas usam calendário UTC.
+
+Verificações locais: `npm.cmd --prefix BackEnd test` concluiu com 247 testes aprovados e um de restauração ignorado. Teste em PostgreSQL 16 isolado, com dados sintéticos em transação revertida e papel sem superusuário, verificou resumo e listagem de janeiro e março excluindo fevereiro e outro tenant. Não foram acessados produção ou dados reais. O Backend deve ser disponibilizado antes do frontend dependente desses parâmetros.

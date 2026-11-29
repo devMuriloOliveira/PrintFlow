@@ -1,7 +1,19 @@
 import { withTenant } from '../db/pool.js'
 import { decryptField } from '../security/crypto.js'
+import { normalizeDashboardPeriod } from './dashboardRepository.js'
 
 const number = (value) => Number(value || 0)
+export const normalizeOrdersPeriod = (options = {}) => {
+  if (options.year == null && options.months == null) return null
+  const year = typeof options.year === 'number' ? String(options.year).padStart(4, '0') : String(options.year)
+  if (options.year == null || options.months == null || !/^\d{4}$/.test(year)) throw new Error('Periodo de vendas invalido. Informe year=YYYY e months com meses distintos entre 1 e 12.')
+  try { return normalizeDashboardPeriod({ year, months: options.months }) }
+  catch (error) { throw new Error(error.message.replace(/do dashboard/g, 'de vendas')) }
+}
+
+const ordersPeriodBounds = (period) => period
+  ? [`${String(period.year).padStart(4, '0')}-01-01`, `${String(period.year + 1).padStart(4, '0')}-01-01`, period.months]
+  : [null, null, null]
 const maskSensitiveIdentifier = (value) => {
   const decrypted = decryptField(value)
   if (!decrypted) return ''
@@ -75,7 +87,9 @@ const readOrders = async (client, tenantId) => {
   return result.rows.map(mapOrder)
 }
 
-export const listOrdersPage = async (tenantId, options = {}) => withTenant(tenantId, async (client) => {
+export const loadOrdersPageWithClient = async (client, tenantId, options = {}) => {
+  const period = normalizeOrdersPeriod(options)
+  const calendarSortDate = period ? "(sort_date at time zone 'UTC')" : 'sort_date'
   const limit = Math.min(100, Math.max(1, Number(options.limit) || 25))
   const offset = Math.max(0, Number(options.offset) || 0)
   const status = options.status ? String(options.status) : null
@@ -89,43 +103,55 @@ export const listOrdersPage = async (tenantId, options = {}) => withTenant(tenan
       select o.id, o.external_id, o.product_id, o.client_id, to_char(o.order_date, 'DD/MM/YYYY') as date, coalesce(c.name, 'Nao informado') as client,
         coalesce(m.name, case when (case when o.marketplace_id is null then 'direct' else coalesce(nullif(o.sales_channel, ''), 'marketplace') end) = 'direct' then 'Venda direta' else 'Nao informado' end) as marketplace, o.product_name as product, o.quantity as qty,
         o.gross, o.fee, o.shipping, o.net, o.profit, o.status, o.delivery_tracking_code,
-        o.packed_at, o.shipped_at, o.delivered_at, case when o.marketplace_id is null then 'direct' else coalesce(nullif(o.sales_channel, ''), 'marketplace') end as sales_channel, false as marketplace_order, o.order_date as sort_date
+        o.packed_at, o.shipped_at, o.delivered_at, case when o.marketplace_id is null then 'direct' else coalesce(nullif(o.sales_channel, ''), 'marketplace') end as sales_channel, false as marketplace_order, ${period ? "o.order_date::timestamp at time zone 'UTC'" : 'o.order_date'} as sort_date
       from orders o left join clients c on c.id = o.client_id and c.tenant_id = o.tenant_id left join marketplaces m on m.id = o.marketplace_id and m.tenant_id = o.tenant_id
       where o.tenant_id = $1
+        and ($10::date is null or (o.order_date >= $10::date and o.order_date < $11::date
+          and extract(month from o.order_date)::int = any($12::int[])))
       union all
-      select s.id, s.external_order_id as external_id, null as product_id, null as client_id, to_char(s.sold_at, 'DD/MM/YYYY') as date, 'Marketplace' as client,
+      select s.id, s.external_order_id as external_id, null as product_id, null as client_id, to_char(${period ? "s.sold_at at time zone 'UTC'" : 's.sold_at'}, 'DD/MM/YYYY') as date, 'Marketplace' as client,
         coalesce(m.name, s.platform) as marketplace, s.product_name as product, s.quantity as qty,
         s.gross, s.marketplace_fee as fee, s.shipping, s.net, s.profit, s.status, '' as delivery_tracking_code,
         null as packed_at, null as shipped_at, null as delivered_at, 'marketplace' as sales_channel, true as marketplace_order, s.sold_at as sort_date
       from tracked_sales s left join marketplaces m on m.id = s.marketplace_id and m.tenant_id = s.tenant_id
       where s.tenant_id = $1
+        and ($10::date is null or (s.sold_at >= ($10::date::timestamp at time zone 'UTC') and s.sold_at < ($11::date::timestamp at time zone 'UTC')
+          and extract(month from s.sold_at at time zone 'UTC')::int = any($12::int[])))
     ), filtered as (
       select * from combined
       where ($2::text is null or status = $2::text)
         and ($3::text is null or sales_channel = $3::text)
         and ($4::text is null or product ilike $4::text or client ilike $4::text or marketplace ilike $4::text)
-        and ($5::date is null or sort_date >= $5::date)
-        and ($6::date is null or sort_date < ($6::date + interval '1 day'))
+        and ($5::date is null or ${calendarSortDate} >= $5::date)
+        and ($6::date is null or ${calendarSortDate} < ($6::date + interval '1 day'))
         and ($9::text is null or client_id::text = $9::text)
     )
     select filtered.*, count(*) over()::int as total_count from filtered
     order by sort_date desc, id desc limit $7 offset $8
-  `, [tenantId, status, salesChannel, search, from, to, limit, offset, clientId])
+  `, [tenantId, status, salesChannel, search, from, to, limit, offset, clientId, ...ordersPeriodBounds(period)])
   const total = result.rows.length ? Number(result.rows[0].total_count || 0) : 0
   return { items: result.rows.map(mapOrder), total, limit, offset }
-})
+}
 
-export const getOrdersSummary = async (tenantId) => withTenant(tenantId, async (client) => {
+export const listOrdersPage = async (tenantId, options = {}) => withTenant(tenantId, (client) => loadOrdersPageWithClient(client, tenantId, options))
+
+export const loadOrdersSummaryWithClient = async (client, tenantId, options = {}) => {
+  const period = normalizeOrdersPeriod(options)
+  const calendarSoldDate = period ? "to_char(sold_at at time zone 'UTC', 'YYYY-MM-DD')" : "to_char(sold_at, 'YYYY-MM-DD')"
   const result = await client.query(`
     with combined as (
-      select o.gross, o.net, o.profit, o.fee, o.shipping, o.status, o.order_date::timestamptz as sold_at,
+      select o.gross, o.net, o.profit, o.fee, o.shipping, o.status, ${period ? "o.order_date::timestamp at time zone 'UTC'" : 'o.order_date::timestamptz'} as sold_at,
         coalesce(m.name, case when (case when o.marketplace_id is null then 'direct' else coalesce(nullif(o.sales_channel, ''), 'marketplace') end) = 'direct' then 'Venda direta' else 'Sem marketplace' end) as marketplace,
         o.product_name as product
       from orders o left join marketplaces m on m.id = o.marketplace_id and m.tenant_id = o.tenant_id where o.tenant_id = $1
+        and ($2::date is null or (o.order_date >= $2::date and o.order_date < $3::date
+          and extract(month from o.order_date)::int = any($4::int[])))
       union all
       select s.gross, s.net, s.profit, s.marketplace_fee as fee, s.shipping, s.status, s.sold_at,
         coalesce(m.name, nullif(s.platform, ''), 'Sem marketplace'), s.product_name
       from tracked_sales s left join marketplaces m on m.id = s.marketplace_id and m.tenant_id = s.tenant_id where s.tenant_id = $1
+        and ($2::date is null or (s.sold_at >= ($2::date::timestamp at time zone 'UTC') and s.sold_at < ($3::date::timestamp at time zone 'UTC')
+          and extract(month from s.sold_at at time zone 'UTC')::int = any($4::int[])))
     )
     select count(*) filter (where coalesce(status, '') <> 'Cancelado')::int as order_count,
       coalesce(sum(gross) filter (where coalesce(status, '') <> 'Cancelado'), 0) as gross,
@@ -142,18 +168,18 @@ export const getOrdersSummary = async (tenantId) => withTenant(tenantId, async (
         from (select marketplace, sum(gross) as value from combined where coalesce(status, '') <> 'Cancelado' group by marketplace) rows) as by_marketplace,
       (select coalesce(jsonb_agg(jsonb_build_object('key', day, 'gross', gross, 'net', net, 'profit', profit,
         'orders', orders, 'cancelledGross', cancelled_gross, 'cancelledOrders', cancelled_orders) order by day), '[]'::jsonb)
-        from (select to_char(sold_at, 'YYYY-MM-DD') as day,
+        from (select ${calendarSoldDate} as day,
           coalesce(sum(gross) filter (where coalesce(status, '') <> 'Cancelado'), 0) as gross,
           coalesce(sum(net) filter (where coalesce(status, '') <> 'Cancelado'), 0) as net,
           coalesce(sum(profit) filter (where coalesce(status, '') <> 'Cancelado'), 0) as profit,
           count(*) filter (where coalesce(status, '') <> 'Cancelado')::int as orders,
           coalesce(sum(gross) filter (where status = 'Cancelado'), 0) as cancelled_gross,
           count(*) filter (where status = 'Cancelado')::int as cancelled_orders
-          from combined group by to_char(sold_at, 'YYYY-MM-DD')) rows) as daily,
+          from combined group by ${calendarSoldDate}) rows) as daily,
       (select coalesce(jsonb_agg(name order by name), '[]'::jsonb) from (select distinct marketplace as name from combined) rows) as marketplace_options,
       (select coalesce(jsonb_agg(name order by name), '[]'::jsonb) from (select distinct product as name from combined where product <> '') rows) as product_options
     from combined
-  `, [tenantId])
+  `, [tenantId, ...ordersPeriodBounds(period)])
   const row = result.rows[0] || {}
   return {
     orderCount: Number(row.order_count || 0), gross: number(row.gross), net: number(row.net), profit: number(row.profit),
@@ -164,7 +190,9 @@ export const getOrdersSummary = async (tenantId) => withTenant(tenantId, async (
     daily: (row.daily || []).map((item) => ({ key: item.key, gross: number(item.gross), net: number(item.net), profit: number(item.profit), orders: Number(item.orders || 0), cancelledGross: number(item.cancelledGross), cancelledOrders: Number(item.cancelledOrders || 0) })),
     options: { marketplaces: row.marketplace_options || [], products: row.product_options || [] }
   }
-})
+}
+
+export const getOrdersSummary = async (tenantId, options = {}) => withTenant(tenantId, (client) => loadOrdersSummaryWithClient(client, tenantId, options))
 
 const readPrintJobs = async (client, tenantId) => {
   const result = await client.query(`

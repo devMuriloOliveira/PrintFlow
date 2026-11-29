@@ -10,7 +10,26 @@ const shippingOrderStatuses = new Set(['Enviado', 'Envio'])
 const completedOrderStatuses = new Set(['Entregue', 'Concluido', 'Concluído'])
 const expenseColors = ['#1768f2', '#29b6c8', '#f59e0b', '#fb923c', '#c83bb7', '#7d8799']
 
-export const emptyDashboardSummary = () => ({
+export const normalizeDashboardPeriod = (options = {}, now = new Date()) => {
+  const year = options.year ?? now.getUTCFullYear()
+  const month = options.month ?? now.getUTCMonth() + 1
+  if (!/^\d{1,4}$/.test(String(year)) || Number(year) < 1 || Number(year) > 9998) throw new Error('Ano do dashboard invalido. Use um ano de 1 a 9998.')
+  const suppliedMonths = options.months != null
+  const months = suppliedMonths ? (Array.isArray(options.months) ? options.months : String(options.months).split(',')) : [month]
+  if (!months.length || months.length > 12 || months.some((value) => !/^\d{1,2}$/.test(String(value)) || Number(value) < 1 || Number(value) > 12) || new Set(months.map(Number)).size !== months.length) {
+    throw new Error(suppliedMonths ? 'Meses do dashboard invalidos. Informe de 1 a 12 meses distintos entre 1 e 12.' : 'Mes do dashboard invalido. Use um mes de 1 a 12.')
+  }
+  const sortedMonths = months.map(Number).sort((a, b) => a - b)
+  return { year: Number(year), month: sortedMonths[0], months: sortedMonths }
+}
+
+const periodBounds = ({ year }) => {
+  const date = (y, m) => `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-01`
+  return { yearFrom: date(year, 1), yearTo: date(year + 1, 1) }
+}
+
+export const emptyDashboardSummary = (options = {}) => ({
+  period: normalizeDashboardPeriod(options),
   totals: { revenue: 0, netRevenue: 0, profit: 0, fees: 0, shipping: 0, manualExpenses: 0, recipeCost: 0, expenseTotal: 0, orderCount: 0, ticket: 0, margin: 0 },
   monthlyRevenue: Array(12).fill(0),
   monthlyExpenses: Array(12).fill(0),
@@ -31,15 +50,23 @@ export const emptyDashboardSummary = () => ({
   pendingOrders: []
 })
 
-const monthIndex = (value) => {
+const calendarDate = (value) => {
   const raw = String(value || '')
-  const parts = raw.split('/').map(Number)
-  const month = parts.length >= 2 ? parts[1] : Number(raw.slice(5, 7))
-  return month >= 1 && month <= 12 ? month - 1 : -1
+  const local = raw.match(/^(\d{2})\/(\d{2})\/(\d{4})$/)
+  const iso = local ? `${local[3]}-${local[2]}-${local[1]}` : raw
+  const date = iso.slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return ''
+  const midnight = new Date(`${date}T00:00:00Z`)
+  if (!Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== date) return ''
+  if (iso.length === 10) return date
+  const timestamp = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : `${iso}Z`)
+  return Number.isFinite(timestamp.getTime()) ? timestamp.toISOString().slice(0, 10) : ''
 }
 
-export const buildDashboardSummary = (data = {}) => {
-  const summary = emptyDashboardSummary()
+export const buildDashboardSummary = (data = {}, options = {}) => {
+  const summary = emptyDashboardSummary(options)
+  const bounds = periodBounds(summary.period)
+  const selectedDate = (date) => date >= bounds.yearFrom && date < bounds.yearTo && summary.period.months.includes(Number(date.slice(5, 7)))
   const products = Array.isArray(data.products) ? data.products : []
   const orders = Array.isArray(data.orders) ? data.orders : []
   const expenses = Array.isArray(data.expenses) ? data.expenses : []
@@ -57,7 +84,13 @@ export const buildDashboardSummary = (data = {}) => {
   const performance = new Map()
   for (const order of orders) {
     const status = String(order.status || '')
-    if (status !== 'Cancelado') {
+    const soldAt = calendarDate(order.date)
+    if (status !== 'Cancelado' && soldAt >= bounds.yearFrom && soldAt < bounds.yearTo) {
+      const month = Number(soldAt.slice(5, 7)) - 1
+      summary.monthlyRevenue[month] += number(order.gross)
+      summary.monthlyOrders[month] += number(order.qty) || 1
+    }
+    if (status !== 'Cancelado' && selectedDate(soldAt)) {
       const quantity = number(order.qty)
       summary.totals.revenue += number(order.gross)
       summary.totals.netRevenue += number(order.net)
@@ -67,11 +100,6 @@ export const buildDashboardSummary = (data = {}) => {
       summary.totals.orderCount += 1
       const product = productsById.get(String(order.productId || '')) || productsByName.get(order.product)
       summary.totals.recipeCost += number(product?.cost) * quantity
-      const month = monthIndex(order.date)
-      if (month >= 0) {
-        summary.monthlyRevenue[month] += number(order.gross)
-        summary.monthlyOrders[month] += quantity || 1
-      }
       const current = performance.get(order.product) || { sales: 0, profit: 0 }
       current.sales += quantity
       current.profit += number(order.profit)
@@ -88,10 +116,11 @@ export const buildDashboardSummary = (data = {}) => {
   const categoryTotals = new Map()
   for (const expense of expenses) {
     const value = number(expense.value)
+    const spentAt = calendarDate(expense.date)
+    if (spentAt >= bounds.yearFrom && spentAt < bounds.yearTo) summary.monthlyExpenses[Number(spentAt.slice(5, 7)) - 1] += value
+    if (!selectedDate(spentAt)) continue
     summary.totals.manualExpenses += value
     categoryTotals.set(expense.category, (categoryTotals.get(expense.category) || 0) + value)
-    const month = monthIndex(expense.date)
-    if (month >= 0) summary.monthlyExpenses[month] += value
   }
   summary.totals.expenseTotal = summary.totals.manualExpenses + summary.totals.fees + summary.totals.shipping + summary.totals.recipeCost
   summary.expenseSegments = [...categoryTotals.entries()].sort((a, b) => b[1] - a[1]).map(([label, value], index) => ({
@@ -159,7 +188,7 @@ const analyticsSql = `
   ), sales as (
     select o.id as resource_id, false as marketplace_order, o.id as direct_order_id, null::bigint as tracked_sale_id, o.external_id,
       o.product_id, o.product_name, o.quantity, o.gross, o.fee, o.shipping, o.net, o.profit, o.status,
-      o.order_date::timestamptz as sold_at,
+      o.order_date::timestamp as sold_at,
       coalesce(product_by_id.cost, product_by_name.cost, 0) * o.quantity as recipe_cost
     from orders o
     left join product_catalog product_by_id on product_by_id.id = o.product_id
@@ -167,15 +196,19 @@ const analyticsSql = `
     where o.tenant_id = $1
     union all
     select s.id, true, null::bigint, s.id, s.external_order_id, null::bigint, s.product_name, s.quantity,
-      s.gross, s.marketplace_fee, s.shipping, s.net, s.profit, s.status, s.sold_at,
+      s.gross, s.marketplace_fee, s.shipping, s.net, s.profit, s.status, s.sold_at at time zone 'UTC',
       coalesce(product_by_name.cost, 0) * s.quantity
     from tracked_sales s
     left join product_by_name on product_by_name.name = s.product_name
     where s.tenant_id = $1
   ), expense_data as (
     select category, amount, expense_date from expenses where tenant_id = $1
+  ), month_sales as (
+    select * from sales where sold_at >= $2::date and sold_at < $3::date and extract(month from sold_at)::int = any($4::int[])
+  ), month_expenses as (
+    select * from expense_data where expense_date >= $2::date and expense_date < $3::date and extract(month from expense_date)::int = any($4::int[])
   ), product_sales as (
-    select product_name, sum(quantity) as sales, sum(profit) as profit from sales
+    select product_name, sum(quantity) as sales, sum(profit) as profit from month_sales
     where status <> 'Cancelado' group by product_name
   ), goal_metrics as (
     select g.id, sum(s.gross) as revenue, sum(s.profit) as profit, count(s.sold_at)::int as orders, avg(s.gross) as ticket
@@ -192,15 +225,16 @@ const analyticsSql = `
       'shipping', coalesce(sum(shipping) filter (where status <> 'Cancelado'), 0),
       'recipeCost', coalesce(sum(recipe_cost) filter (where status <> 'Cancelado'), 0),
       'orderCount', count(*) filter (where status <> 'Cancelado')
-    ) from sales) as sales_totals,
-    (select coalesce(sum(amount), 0) from expense_data) as manual_expenses,
+    ) from month_sales) as sales_totals,
+    (select coalesce(sum(amount), 0) from month_expenses) as manual_expenses,
     (select coalesce(jsonb_agg(jsonb_build_object('month', month, 'revenue', revenue, 'orders', orders) order by month), '[]'::jsonb)
       from (select extract(month from sold_at)::int as month, sum(gross) as revenue, sum(case when quantity = 0 then 1 else quantity end) as orders
-        from sales where status <> 'Cancelado' group by extract(month from sold_at)) monthly) as monthly_sales,
+        from sales where status <> 'Cancelado' and sold_at >= $2::date and sold_at < $3::date group by extract(month from sold_at)) monthly) as monthly_sales,
     (select coalesce(jsonb_agg(jsonb_build_object('month', month, 'value', value) order by month), '[]'::jsonb)
-      from (select extract(month from expense_date)::int as month, sum(amount) as value from expense_data group by extract(month from expense_date)) monthly) as monthly_expenses,
+      from (select extract(month from expense_date)::int as month, sum(amount) as value from expense_data
+        where expense_date >= $2::date and expense_date < $3::date group by extract(month from expense_date)) monthly) as monthly_expenses,
     (select coalesce(jsonb_agg(jsonb_build_object('label', category, 'total', total) order by total desc), '[]'::jsonb)
-      from (select category, sum(amount) as total from expense_data group by category) categories) as expense_categories,
+      from (select category, sum(amount) as total from month_expenses group by category) categories) as expense_categories,
     (select coalesce(jsonb_agg(jsonb_build_object('id', pc.id, 'name', pc.name, 'sku', pc.sku, 'thumb', pc.thumb,
       'margin', pc.margin, 'sales', coalesce(ps.sales, 0), 'orderProfit', coalesce(ps.profit, 0))
       order by coalesce(ps.profit, 0) desc, pc.created_at desc), '[]'::jsonb)
@@ -227,7 +261,7 @@ const analyticsSql = `
       ) from company_settings settings where settings.tenant_id = $1) as onboarding
     ,(select coalesce(jsonb_agg(jsonb_build_object('id', external_id) order by sold_at asc), '[]'::jsonb) from
       (select external_id, sold_at from sales where status not in ('Cancelado', 'Entregue', 'Concluido', 'Concluído')
-        and sold_at < now() - interval '7 days' order by sold_at asc limit 3) delayed) as overdue_orders
+        and sold_at < (now() at time zone 'UTC') - interval '7 days' order by sold_at asc limit 3) delayed) as overdue_orders
     ,(select coalesce(jsonb_agg(jsonb_build_object('name', case when connection_name <> '' then connection_name else platform end) order by updated_at desc), '[]'::jsonb)
       from marketplace_integrations where tenant_id = $1 and (status = 'error' or last_error <> '')) as integration_errors
 `
@@ -273,8 +307,8 @@ const operationalSql = `
   from job_counts
 `
 
-const mapDatabaseSummary = (analytics, operational) => {
-  const summary = emptyDashboardSummary()
+const mapDatabaseSummary = (analytics, operational, period) => {
+  const summary = emptyDashboardSummary(period)
   const sales = analytics.sales_totals || {}
   summary.totals = {
     revenue: number(sales.revenue), netRevenue: number(sales.netRevenue), profit: number(sales.profit), fees: number(sales.fees),
@@ -320,10 +354,12 @@ const mapDatabaseSummary = (analytics, operational) => {
   return summary
 }
 
-export const loadDashboardSummaryWithClient = async (client, tenantId) => {
-  const analyticsResult = await client.query(analyticsSql, [tenantId])
+export const loadDashboardSummaryWithClient = async (client, tenantId, options = {}) => {
+  const period = normalizeDashboardPeriod(options)
+  const bounds = periodBounds(period)
+  const analyticsResult = await client.query(analyticsSql, [tenantId, bounds.yearFrom, bounds.yearTo, period.months])
   const operationalResult = await client.query(operationalSql, [tenantId])
-  return mapDatabaseSummary(analyticsResult.rows[0] || {}, operationalResult.rows[0] || {})
+  return mapDatabaseSummary(analyticsResult.rows[0] || {}, operationalResult.rows[0] || {}, period)
 }
 
-export const getDashboardSummary = (tenantId) => withTenant(tenantId, (client) => loadDashboardSummaryWithClient(client, tenantId))
+export const getDashboardSummary = (tenantId, options = {}) => withTenant(tenantId, (client) => loadDashboardSummaryWithClient(client, tenantId, options))
