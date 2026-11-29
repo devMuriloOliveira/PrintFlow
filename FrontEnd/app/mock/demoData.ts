@@ -231,9 +231,18 @@ export const getMockInventoryOverview = (options: { from?: string; to?: string; 
   }
 }
 
-export const getMockOrdersPage = (params: { limit?: number; offset?: number; status?: string; salesChannel?: string; search?: string; from?: string; to?: string; clientId?: string } = {}): OrdersPage => {
+const orderInPeriod = (date: string, params: { year?: number; months?: string; from?: string; to?: string }) => {
+  const key = date.includes('/') ? date.split('/').reverse().join('-') : date.slice(0, 10)
+  const [year, month] = key.split('-').map(Number)
+  return (!params.year || year === params.year) &&
+    (!params.months || params.months.split(',').map(Number).includes(month)) &&
+    (!params.from || key >= params.from) && (!params.to || key <= params.to)
+}
+
+export const getMockOrdersPage = (params: { limit?: number; offset?: number; status?: string; salesChannel?: string; search?: string; from?: string; to?: string; clientId?: string; year?: number; months?: string } = {}): OrdersPage => {
   const term = String(params.search || '').toLowerCase()
   const rows = mockOrders.filter(item =>
+    orderInPeriod(item.date, params) &&
     (!params.status || item.status === params.status) &&
     (!params.salesChannel || item.salesChannel === params.salesChannel) &&
     (!params.clientId || item.clientId === params.clientId) &&
@@ -256,12 +265,13 @@ export const getMockFinancialHistory = (options: { resource?: string; limit?: nu
   return { items: filtered.slice(offset, offset + limit), total: filtered.length, limit, offset }
 }
 
-export const getMockOrdersSummary = () => {
-  const active = mockOrders.filter(item => item.status !== 'Cancelado')
-  const cancelled = mockOrders.filter(item => item.status === 'Cancelado')
+export const getMockOrdersSummary = (params: { year?: number; months?: string } = {}) => {
+  const orders = mockOrders.filter(item => orderInPeriod(item.date, params))
+  const active = orders.filter(item => item.status !== 'Cancelado')
+  const cancelled = orders.filter(item => item.status === 'Cancelado')
   const marketplaceTotals = new Map<string, number>()
   const dailyTotals = new Map<string, { key: string; gross: number; net: number; profit: number; orders: number; cancelledGross: number; cancelledOrders: number }>()
-  for (const order of mockOrders) {
+  for (const order of orders) {
     const key = order.date.includes('/') ? order.date.split('/').reverse().join('-') : order.date.slice(0, 10)
     const row = dailyTotals.get(key) || { key, gross: 0, net: 0, profit: 0, orders: 0, cancelledGross: 0, cancelledOrders: 0 }
     if (order.status === 'Cancelado') { row.cancelledGross += order.gross; row.cancelledOrders += 1 }
@@ -275,13 +285,13 @@ export const getMockOrdersSummary = () => {
     profit: active.reduce((sum, item) => sum + item.profit, 0),
     fees: active.reduce((sum, item) => sum + item.fee, 0),
     shipping: active.reduce((sum, item) => sum + item.shipping, 0),
-    ticket: active.reduce((sum, item) => sum + item.gross, 0) / active.length,
+    ticket: active.length ? active.reduce((sum, item) => sum + item.gross, 0) / active.length : 0,
     cancelledCount: cancelled.length,
     cancelledGross: cancelled.reduce((sum, item) => sum + item.gross, 0),
-    byStatus: ['Aguardando', 'Producao', 'Envio', 'Concluido', 'Cancelado'].map(status => ({ status, count: mockOrders.filter(item => item.status === status).length })),
+    byStatus: [...new Set(orders.map(item => item.status))].map(status => ({ status, count: orders.filter(item => item.status === status).length })),
     byMarketplace: [...marketplaceTotals.entries()].sort((a, b) => b[1] - a[1]).map(([name, value]) => ({ name, value })),
     daily: [...dailyTotals.values()].sort((a, b) => a.key.localeCompare(b.key)),
-    options: { marketplaces: [...new Set(mockOrders.map(item => item.marketplace || 'Sem marketplace'))].sort(), products: [...new Set(mockOrders.map(item => item.product))].sort() }
+    options: { marketplaces: [...new Set(orders.map(item => item.marketplace || 'Sem marketplace'))].sort(), products: [...new Set(orders.map(item => item.product))].sort() }
   }
 }
 

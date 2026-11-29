@@ -147,6 +147,7 @@ export type SubscriptionAccess = {
 }
 
 export type DashboardSummary = {
+  period: { year: number; month: number; months: number[] }
   totals: { revenue: number; netRevenue: number; profit: number; fees: number; shipping: number; manualExpenses: number; recipeCost: number; expenseTotal: number; orderCount: number; ticket: number; margin: number }
   monthlyRevenue: number[]
   monthlyExpenses: number[]
@@ -197,7 +198,8 @@ const emptyData = (): AppData => ({
   settings: null
 })
 
-export const emptyDashboardSummary = (): DashboardSummary => ({
+export const emptyDashboardSummary = (period = { year: new Date().getFullYear(), months: [new Date().getMonth() + 1] }): DashboardSummary => ({
+  period: { year: period.year, month: period.months[0], months: [...period.months] },
   totals: { revenue: 0, netRevenue: 0, profit: 0, fees: 0, shipping: 0, manualExpenses: 0, recipeCost: 0, expenseTotal: 0, orderCount: 0, ticket: 0, margin: 0 },
   monthlyRevenue: Array(12).fill(0), monthlyExpenses: Array(12).fill(0), monthlyOrders: Array(12).fill(0),
   expenseSegments: [], productPerformance: [], goals: [],
@@ -262,15 +264,25 @@ const mockReportSummary = (source: AppData, params: Record<string, any> = {}): R
   return result
 }
 
-const mockDashboardSummary = (source: AppData): DashboardSummary => {
-  const summary = emptyDashboardSummary()
+const mockDashboardSummary = (source: AppData, period: { year: number; months: number[] }): DashboardSummary => {
+  const summary = emptyDashboardSummary(period)
   const productsById = new Map<string, Product>(), productsByName = new Map<string, Product>()
   for (const product of source.products) {
     if (product.id && !productsById.has(String(product.id))) productsById.set(String(product.id), product)
     if (!productsByName.has(product.name)) productsByName.set(product.name, product)
   }
   const performance = new Map<string, { sales: number; profit: number }>()
-  const month = (value: string) => { const parts = String(value || '').split('/').map(Number); const result = parts.length >= 2 ? parts[1] : Number(String(value || '').slice(5, 7)); return result >= 1 && result <= 12 ? result - 1 : -1 }
+  const dateParts = (value: string) => {
+    const raw = String(value || '')
+    const local = raw.match(/^(\d{2})\/(\d{2})\/(\d{4})$/)
+    const iso = local ? `${local[3]}-${local[2]}-${local[1]}` : raw
+    const date = iso.slice(0, 10)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null
+    const midnight = new Date(`${date}T00:00:00Z`)
+    if (!Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== date) return null
+    const timestamp = iso.length === 10 ? midnight : new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : `${iso}Z`)
+    return Number.isFinite(timestamp.getTime()) ? { year: timestamp.getUTCFullYear(), month: timestamp.getUTCMonth() + 1 } : null
+  }
   const awaitingOrderStatuses = new Set(['Novo', 'Pendente', 'Aguardando', 'Aguardando confirmação', 'Aguardando confirmacao'])
   const activeOrderStatuses = new Set(['Produção', 'Producao', 'Em producao', 'Impresso', 'Embalando'])
   const shippingOrderStatuses = new Set(['Enviado', 'Envio'])
@@ -279,13 +291,18 @@ const mockDashboardSummary = (source: AppData): DashboardSummary => {
     const status = String(order.status || '')
     if (status !== 'Cancelado') {
       const quantity = Number(order.qty || 0)
-      summary.totals.revenue += Number(order.gross || 0); summary.totals.netRevenue += Number(order.net || 0); summary.totals.profit += Number(order.profit || 0)
-      summary.totals.fees += Number(order.fee || 0); summary.totals.shipping += Number(order.shipping || 0); summary.totals.orderCount += 1
-      const product = productsById.get(String(order.productId || '')) || productsByName.get(order.product)
-      summary.totals.recipeCost += Number(product?.cost || 0) * quantity
-      const monthIndex = month(order.date)
-      if (monthIndex >= 0) { summary.monthlyRevenue[monthIndex] += Number(order.gross || 0); summary.monthlyOrders[monthIndex] += quantity || 1 }
-      const item = performance.get(order.product) || { sales: 0, profit: 0 }; item.sales += quantity; item.profit += Number(order.profit || 0); performance.set(order.product, item)
+      const date = dateParts(order.date)
+      if (date?.year === period.year && date.month >= 1 && date.month <= 12) {
+        const monthIndex = date.month - 1
+        summary.monthlyRevenue[monthIndex] += Number(order.gross || 0); summary.monthlyOrders[monthIndex] += quantity || 1
+        if (period.months.includes(date.month)) {
+          summary.totals.revenue += Number(order.gross || 0); summary.totals.netRevenue += Number(order.net || 0); summary.totals.profit += Number(order.profit || 0)
+          summary.totals.fees += Number(order.fee || 0); summary.totals.shipping += Number(order.shipping || 0); summary.totals.orderCount += 1
+          const product = productsById.get(String(order.productId || '')) || productsByName.get(order.product)
+          summary.totals.recipeCost += Number(product?.cost || 0) * quantity
+          const item = performance.get(order.product) || { sales: 0, profit: 0 }; item.sales += quantity; item.profit += Number(order.profit || 0); performance.set(order.product, item)
+        }
+      }
     }
     if (awaitingOrderStatuses.has(status)) summary.orderStages.awaiting += 1
     if (activeOrderStatuses.has(status)) summary.orderStages.production += 1
@@ -295,7 +312,13 @@ const mockDashboardSummary = (source: AppData): DashboardSummary => {
   summary.totals.ticket = summary.totals.orderCount ? summary.totals.revenue / summary.totals.orderCount : 0
   summary.totals.margin = summary.totals.revenue ? summary.totals.profit / summary.totals.revenue * 100 : 0
   const categories = new Map<string, number>()
-  for (const expense of source.expenses) { const value = Number(expense.value || 0); summary.totals.manualExpenses += value; categories.set(expense.category, (categories.get(expense.category) || 0) + value); const monthIndex = month(expense.date); if (monthIndex >= 0) summary.monthlyExpenses[monthIndex] += value }
+  for (const expense of source.expenses) {
+    const date = dateParts(expense.date)
+    if (date?.year !== period.year || date.month < 1 || date.month > 12) continue
+    const value = Number(expense.value || 0)
+    summary.monthlyExpenses[date.month - 1] += value
+    if (period.months.includes(date.month)) { summary.totals.manualExpenses += value; categories.set(expense.category, (categories.get(expense.category) || 0) + value) }
+  }
   summary.totals.expenseTotal = summary.totals.manualExpenses + summary.totals.fees + summary.totals.shipping + summary.totals.recipeCost
   const colors = ['#1768f2', '#29b6c8', '#f59e0b', '#fb923c', '#c83bb7', '#7d8799']
   summary.expenseSegments = [...categories.entries()].sort((a, b) => b[1] - a[1]).map(([label, value], index) => ({ label, value: summary.totals.manualExpenses ? Number((value / summary.totals.manualExpenses * 100).toFixed(1)) : 0, color: colors[index % colors.length] }))
@@ -539,9 +562,9 @@ export const useAppData = () => {
   }
 
   const resourceHeaders = () => auth.authHeaders.value
-  const loadDashboardSummary = () => mockEnabled
-    ? Promise.resolve(mockDashboardSummary(cloneMock(mockAppData)))
-    : $fetch<DashboardSummary>(apiUrl('/api/dashboard-summary'), { headers: resourceHeaders() })
+  const loadDashboardSummary = (period: { year: number; months: number[] }) => mockEnabled
+    ? Promise.resolve(mockDashboardSummary(cloneMock(mockAppData), period))
+    : $fetch<DashboardSummary>(apiUrl('/api/dashboard-summary'), { query: { year: period.year, months: period.months.join(',') }, headers: resourceHeaders() })
   const loadReportSummary = (params: Record<string, string | number | undefined>) => mockEnabled
     ? Promise.resolve(mockReportSummary(cloneMock(mockAppData), params))
     : $fetch<ReportSummary>(apiUrl('/api/reports/summary'), { query: params, headers: resourceHeaders() })
@@ -798,22 +821,22 @@ export const useAppData = () => {
     return $fetch<{ items: MarketplaceOrder[]; total: number; limit: number; offset: number }>(apiUrl(`/api/marketplace-orders${suffix}`), { headers: resourceHeaders() })
   }
 
-  const loadOrdersPage = async (params: { limit?: number; offset?: number; status?: string; salesChannel?: string; search?: string; from?: string; to?: string; clientId?: string } = {}) => {
+  const loadOrdersPage = async (params: { limit?: number; offset?: number; status?: string; salesChannel?: string; search?: string; from?: string; to?: string; clientId?: string; year?: number; months?: string } = {}) => {
     if (mockEnabled) return getMockOrdersPage(params)
     const query = new URLSearchParams()
-    for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== '') query.set(key, String(value))
+    for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== '') query.set(key, key === 'year' ? String(value).padStart(4, '0') : String(value))
     const suffix = query.toString() ? `?${query.toString()}` : ''
     return $fetch<OrdersPage>(apiUrl(`/api/orders${suffix}`), { headers: resourceHeaders() })
   }
   const loadClientOrders = (clientId: string) => loadOrdersPage({ clientId, salesChannel: 'direct', limit: 100, offset: 0 })
 
-  const loadOrdersSummary = async () => mockEnabled ? getMockOrdersSummary() : $fetch<{
+  const loadOrdersSummary = async (params: { year?: number; months?: string } = {}) => mockEnabled ? getMockOrdersSummary(params) : $fetch<{
     orderCount: number; gross: number; net: number; profit: number; fees: number; shipping: number; ticket: number; cancelledCount: number; cancelledGross: number;
     byStatus: Array<{ status: string; count: number }>;
     byMarketplace: Array<{ name: string; value: number }>;
     daily: Array<{ key: string; gross: number; net: number; profit: number; orders: number; cancelledGross: number; cancelledOrders: number }>;
     options: { marketplaces: string[]; products: string[] }
-  }>(apiUrl('/api/orders/summary'), { headers: resourceHeaders() })
+  }>(apiUrl('/api/orders/summary'), { query: params.year === undefined ? params : { ...params, year: String(params.year).padStart(4, '0') }, headers: resourceHeaders() })
 
   const generateRecurringExpenses = async () => {
     if (mockEnabled) return 0

@@ -11,6 +11,15 @@ const productFilter = ref('Todos')
 const operationalFilter = ref('Todos')
 const selectedMetric = ref<'gross' | 'net' | 'profit' | 'orders' | 'cancelled'>('gross')
 const chartPeriod = ref<'week' | 'month' | 'year'>('month')
+const currentDate = new Date()
+const selectedPeriod = ref({ year: currentDate.getFullYear(), months: [currentDate.getMonth() + 1] })
+const periodForm = reactive({ year: selectedPeriod.value.year, months: [...selectedPeriod.value.months] })
+const periodDialog = ref<HTMLDialogElement | null>(null)
+const periodButton = ref<HTMLButtonElement | null>(null)
+const monthNames = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro']
+const validPeriod = computed(() => Number.isInteger(periodForm.year) && periodForm.year >= 1 && periodForm.year <= 9998 && periodForm.months.length > 0 && periodForm.months.every(month => Number.isInteger(month) && month >= 1 && month <= 12))
+const periodLabel = computed(() => `${selectedPeriod.value.months.map(month => monthNames[month - 1]).join(', ')} de ${selectedPeriod.value.year}`)
+const periodQuery = () => ({ year: selectedPeriod.value.year, months: selectedPeriod.value.months.join(',') })
 const manualQuantities = reactive<Record<string, number>>({})
 const savingProduct = reactive<Record<string, boolean>>({})
 const manualClientId = ref('')
@@ -28,6 +37,11 @@ const tablePage = ref(0)
 const tablePageSize = ref(25)
 const tableTotal = ref(0)
 const tableLoading = ref(false)
+const tableError = ref('')
+const summaryLoading = ref(false)
+const summaryError = ref('')
+let tableRequest = 0
+let summaryRequest = 0
 const dailyOrders = ref<any[]>([])
 const ordersSummary = ref<Awaited<ReturnType<typeof loadOrdersSummary>> | null>(null)
 let tableSearchTimer: ReturnType<typeof setTimeout> | null = null
@@ -46,30 +60,70 @@ const filtered = computed(() => tableOrders.value.filter(o =>
 ))
 const loadTableOrders = async (reset = true) => {
   if (reset) tablePage.value = 0
+  if (reset) selectedOrderId.value = ''
+  const request = ++tableRequest
   tableLoading.value = true
+  tableError.value = ''
+  tableOrders.value = []
+  tableTotal.value = 0
   try {
-    const result = await loadOrdersPage({ limit: tablePageSize.value, offset: tablePage.value * tablePageSize.value, status: status.value === 'Todos' ? undefined : status.value, search: search.value.trim() || undefined })
+    const result = await loadOrdersPage({ ...periodQuery(), limit: tablePageSize.value, offset: tablePage.value * tablePageSize.value, status: status.value === 'Todos' ? undefined : status.value, search: search.value.trim() || undefined })
+    if (request !== tableRequest) return
     tableOrders.value = result.items
     tableTotal.value = result.total
   } catch (error: any) {
-    notify(error?.data?.error || error?.message || 'Nao foi possivel carregar a pagina de vendas.')
-  } finally { tableLoading.value = false }
+    if (request === tableRequest) tableError.value = error?.data?.error || error?.message || 'Não foi possível carregar a página de vendas.'
+  } finally { if (request === tableRequest) tableLoading.value = false }
 }
-const changeTablePage = (page: number) => { const maxPage = Math.max(0, Math.ceil(tableTotal.value / tablePageSize.value) - 1); tablePage.value = Math.min(Math.max(0, page), maxPage); void loadTableOrders(false) }
+const changeTablePage = (page: number) => { const maxPage = Math.max(0, Math.ceil(tableTotal.value / tablePageSize.value) - 1); tablePage.value = Math.min(Math.max(0, page), maxPage); selectedOrderId.value = ''; void loadTableOrders(false) }
 const loadSummary = async () => {
-  try { ordersSummary.value = await loadOrdersSummary() } catch { /* fallback local permanece ativo */ }
+  const request = ++summaryRequest
+  summaryLoading.value = true
+  summaryError.value = ''
+  ordersSummary.value = null
+  try {
+    const result = await loadOrdersSummary(periodQuery())
+    if (request === summaryRequest) ordersSummary.value = result
+  } catch (error: any) {
+    if (request === summaryRequest) summaryError.value = error?.data?.error || error?.message || 'Não foi possível carregar o resumo de vendas.'
+  } finally { if (request === summaryRequest) summaryLoading.value = false }
+}
+const restorePeriodFocus = () => periodButton.value?.focus()
+const closePeriodPicker = () => { periodDialog.value?.close(); restorePeriodFocus() }
+const openPeriodPicker = () => {
+  periodForm.year = selectedPeriod.value.year
+  periodForm.months = [...selectedPeriod.value.months]
+  periodDialog.value?.showModal()
+}
+const applyPeriod = () => {
+  if (!validPeriod.value) return
+  selectedPeriod.value = { year: periodForm.year, months: [...new Set(periodForm.months)].sort((a, b) => a - b) }
+  if (tableSearchTimer) clearTimeout(tableSearchTimer)
+  marketplaceFilter.value = 'Todos'
+  productFilter.value = 'Todos'
+  closePeriodPicker()
+  void Promise.all([loadTableOrders(), loadSummary()])
 }
 const loadDailyOrders = async () => {
   try { dailyOrders.value = (await loadOrdersPage({ from: today(), to: today(), salesChannel: 'direct', limit: 100, offset: 0 })).items } catch { dailyOrders.value = [] }
 }
 onMounted(() => { void subscription.load(); void loadTableOrders(); void loadSummary(); void loadDailyOrders() })
-watch([search, status], () => { if (tableSearchTimer) clearTimeout(tableSearchTimer); tableSearchTimer = setTimeout(() => void loadTableOrders(), 250) })
+watch([search, status], () => {
+  if (tableSearchTimer) clearTimeout(tableSearchTimer)
+  tableRequest += 1
+  tableLoading.value = true
+  tableOrders.value = []
+  tableTotal.value = 0
+  selectedOrderId.value = ''
+  tableSearchTimer = setTimeout(() => void loadTableOrders(), 250)
+})
+onBeforeUnmount(() => { if (tableSearchTimer) clearTimeout(tableSearchTimer); tableRequest += 1; summaryRequest += 1; orderAuditRequest += 1 })
 const statusColors: Record<string, string> = { Novo: '#1768f2', Producao: '#f6b917', Impresso: '#b23bc1', Embalando: '#f57c1f', Enviado: '#2f77d5', Entregue: '#21aa91', Cancelado: '#ef4444' }
 const metricCards = computed(() => [
   { key: 'gross' as const, label: 'Receita Bruta', value: formatCurrency(ordersSummary.value?.gross || 0), icon: 'money', note: 'Vendas ativas', color: 'green', points: (ordersSummary.value?.daily || []).map(row => row.gross) },
   { key: 'net' as const, label: 'Receita Líquida', value: formatCurrency(ordersSummary.value?.net || 0), icon: 'wallet', note: 'Vendas ativas', color: 'blue', points: (ordersSummary.value?.daily || []).map(row => row.net) },
   { key: 'profit' as const, label: 'Lucro Total', value: formatCurrency(ordersSummary.value?.profit || 0), icon: 'money', change: `Margem ${((ordersSummary.value?.gross || 0) ? (ordersSummary.value?.profit || 0) / (ordersSummary.value?.gross || 1) * 100 : 0).toFixed(1)}%`, color: 'green', points: (ordersSummary.value?.daily || []).map(row => row.profit) },
-  { key: 'orders' as const, label: 'Pedidos no Mês', value: formatNumber(ordersSummary.value?.orderCount || 0), icon: 'bag', note: 'Pedidos ativos', color: 'purple', points: (ordersSummary.value?.daily || []).map(row => row.orders) },
+  { key: 'orders' as const, label: 'Pedidos no período', value: formatNumber(ordersSummary.value?.orderCount || 0), icon: 'bag', note: 'Pedidos ativos', color: 'purple', points: (ordersSummary.value?.daily || []).map(row => row.orders) },
   { key: 'cancelled' as const, label: 'Vendas canceladas', value: formatCurrency(ordersSummary.value?.cancelledGross || 0), icon: 'close', note: `${formatNumber(ordersSummary.value?.cancelledCount || 0)} pedido(s)`, color: 'red', points: (ordersSummary.value?.daily || []).map(row => row.cancelledGross) }
 ])
 const metricCardsWithSummary = metricCards
@@ -308,9 +362,10 @@ const adjustManualQuantity = (product: any, delta: number) => {
   void saveManualQuantity(product, current + delta)
 }
 const dateKey = (date: Date) => {
-  if (chartPeriod.value === 'week') return date.toISOString().slice(0, 10)
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  if (chartPeriod.value === 'week') return `${date.getFullYear()}-${month}-${String(date.getDate()).padStart(2, '0')}`
   if (chartPeriod.value === 'year') return String(date.getFullYear())
-  return date.toISOString().slice(0, 7)
+  return `${date.getFullYear()}-${month}`
 }
 const formatChartLabel = (key: string) => {
   const [year, month, day] = key.split('-').map(Number)
@@ -365,7 +420,23 @@ const marketplaceBars = computed(() => {
   <div>
     <PageHeader title="Vendas" subtitle="Gerencie seus pedidos e acompanhe o desempenho das suas vendas."><NuxtLink class="btn btn--primary" :to="subscription.isLimitReached('ordersMonthly') ? subscription.upgradePath : '/vendas/novo'"><UiIcon :name="subscription.isLimitReached('ordersMonthly') ? 'lock' : 'plus'"/>{{ subscription.isLimitReached('ordersMonthly') ? 'Limite atingido · Upgrade' : 'Nova Venda' }}</NuxtLink></PageHeader>
     <PlanLimitNotice resource="ordersMonthly" label="pedidos deste mês" remaining-text="Pedidos já registrados, produção, envio e histórico continuam disponíveis normalmente." />
-    <div class="metrics-grid metrics-grid--5 sales-metrics">
+    <div class="sales-period-action">
+      <span id="sales-selected-period" class="sales-period-action__summary" aria-live="polite">{{ periodLabel }}</span>
+      <button ref="periodButton" class="btn btn--primary" type="button" aria-haspopup="dialog" aria-controls="sales-period-dialog" aria-describedby="sales-selected-period" @click="openPeriodPicker">Selecionar</button>
+    </div>
+    <dialog id="sales-period-dialog" ref="periodDialog" class="sales-period-dialog" aria-labelledby="sales-period-title" aria-describedby="sales-period-help" @cancel.prevent="closePeriodPicker" @close="restorePeriodFocus">
+      <form @submit.prevent="applyPeriod">
+        <h2 id="sales-period-title">Selecionar período</h2>
+        <p id="sales-period-help">Escolha um ou mais meses do mesmo ano para consultar os indicadores, gráficos e a lista de pedidos. O registro rápido de vendas continua mostrando hoje.</p>
+        <label class="sales-period-dialog__year" for="sales-year">Ano<input id="sales-year" v-model.number="periodForm.year" type="number" min="1" max="9998" step="1" required autofocus /></label>
+        <fieldset class="sales-period-dialog__months"><legend>Meses</legend><label v-for="(month, index) in monthNames" :key="month"><input v-model="periodForm.months" type="checkbox" :value="index + 1" />{{ month }}</label></fieldset>
+        <p v-if="!periodForm.months.length" role="status">Selecione pelo menos um mês.</p>
+        <div class="sales-period-dialog__actions"><button class="btn" type="button" @click="closePeriodPicker">Cancelar</button><button class="btn btn--primary" type="submit" :disabled="!validPeriod">Salvar</button></div>
+      </form>
+    </dialog>
+    <p v-if="summaryLoading" class="sales-load-status" role="status">Carregando indicadores de {{ periodLabel }}...</p>
+    <div v-else-if="summaryError" class="sales-load-status sales-load-status--error" role="alert">{{ summaryError }} <button class="btn btn--compact" type="button" @click="loadSummary">Tentar novamente</button></div>
+    <div v-if="ordersSummary" class="metrics-grid metrics-grid--5 sales-metrics">
       <MetricCard
         v-for="card in metricCardsWithSummary"
         :key="card.key"
@@ -381,12 +452,12 @@ const marketplaceBars = computed(() => {
         @click="selectedMetric = card.key"
       />
     </div>
-    <PanelCard class="sales-chart-panel" :title="selectedDetail.title" :subtitle="`${selectedDetail.totalLabel}: ${selectedDetail.formatter(detailedChart.total)}`">
+    <PanelCard v-if="ordersSummary" class="sales-chart-panel" :title="selectedDetail.title" :subtitle="`${periodLabel} · ${selectedDetail.totalLabel}: ${selectedDetail.formatter(detailedChart.total)}`">
       <template #actions>
-        <div class="segmented-control" aria-label="Período do gráfico">
-          <button type="button" :class="{ active: chartPeriod === 'week' }" @click="chartPeriod = 'week'">Semana</button>
-          <button type="button" :class="{ active: chartPeriod === 'month' }" @click="chartPeriod = 'month'">Mês</button>
-          <button type="button" :class="{ active: chartPeriod === 'year' }" @click="chartPeriod = 'year'">Ano</button>
+        <div class="segmented-control" aria-label="Agrupamento do gráfico no período selecionado">
+          <button type="button" :class="{ active: chartPeriod === 'week' }" :aria-pressed="chartPeriod === 'week'" @click="chartPeriod = 'week'">Dias</button>
+          <button type="button" :class="{ active: chartPeriod === 'month' }" :aria-pressed="chartPeriod === 'month'" @click="chartPeriod = 'month'">Meses</button>
+          <button type="button" :class="{ active: chartPeriod === 'year' }" :aria-pressed="chartPeriod === 'year'" @click="chartPeriod = 'year'">Ano</button>
         </div>
       </template>
       <LineChart :values="detailedChart.values" :labels="detailedChart.labels" :color="selectedDetail.color" />
@@ -425,12 +496,14 @@ const marketplaceBars = computed(() => {
       <button class="btn" @click="search='';status='Todos';marketplaceFilter='Todos';productFilter='Todos';operationalFilter='Todos'"><UiIcon name="close" :size="16"/> Limpar filtros</button>
     </div>
     <div class="split-layout">
-      <PanelCard title="Pedidos">
-        <div class="table-scroll"><table class="data-table">
+      <PanelCard title="Pedidos" :subtitle="periodLabel">
+        <p v-if="tableLoading" class="sales-load-status" role="status">Carregando vendas de {{ periodLabel }}...</p>
+        <div v-else-if="tableError" class="sales-load-status sales-load-status--error" role="alert">{{ tableError }} <button class="btn btn--compact" type="button" @click="loadTableOrders(false)">Tentar novamente</button></div>
+        <div v-else class="table-scroll"><table class="data-table">
           <thead><tr><th>Nº Pedido</th><th>Data</th><th>Cliente</th><th>Marketplace</th><th>Produto</th><th>Qtd.</th><th>Impressora</th><th>Valor Bruto</th><th>Taxa</th><th>Frete</th><th>Receita Líquida</th><th>Lucro</th><th>Status</th><th></th></tr></thead>
           <tbody><tr v-if="!filtered.length"><td colspan="14"><div class="empty-state"><div><div class="empty-state__icon"><UiIcon name="bag"/></div><h3>Nenhum pedido encontrado</h3><p>Ajuste os filtros ou cadastre uma nova venda.</p><NuxtLink class="btn btn--primary" to="/vendas/novo">Nova Venda</NuxtLink></div></div></td></tr><tr v-for="o in filtered" :key="o.dbId || o.id"><td><div class="table-product table-product--editable"><strong>{{ o.id }}</strong><button v-if="!o.marketplaceOrder" class="row-action row-action--edit" title="Editar pedido" @click.stop="editOrder(o)"><UiIcon name="edit" :size="15"/></button><span v-else class="badge badge--gray" title="Pedido sincronizado automaticamente">ML</span><button class="order-open-link" @click.stop="selectOrder(o)">Acompanhar</button></div></td><td>{{ o.date }}</td><td>{{ o.client }}</td><td>{{ o.marketplace }}</td><td>{{ o.product }}</td><td>{{ o.qty }}</td><td><select class="select-compact" :disabled="o.marketplaceOrder || assigningPrinter[orderKey(o)]" :value="printJobForOrder(o)?.printerId || ''" @change="assignOrderPrinter(o, ($event.target as HTMLSelectElement).value)"><option value="">{{ o.marketplaceOrder ? 'Gerenciar no canal' : 'Fila' }}</option><option v-for="printer in printers" :key="printer.id" :value="printer.id">{{ printer.name }} - {{ printerBusyLabel(printer.id || '') }}</option></select><small v-if="printJobForOrder(o)" style="display:block;margin-top:4px;color:var(--muted)">{{ printJobForOrder(o)?.status }} · {{ printJobForOrder(o)?.printerName || 'Sem impressora' }}</small></td><td>{{ formatCurrency(o.gross) }}</td><td>{{ formatCurrency(o.fee) }}</td><td>{{ formatCurrency(o.shipping) }}</td><td>{{ formatCurrency(o.net) }}</td><td>{{ formatCurrency(o.profit) }}</td><td><span class="badge" :class="badgeClass(o.status)">{{ o.status }}</span></td><td><button v-if="!o.marketplaceOrder" class="row-action" title="Excluir pedido" @click.stop="removeOrder(o)"><UiIcon name="close" :size="16"/></button></td></tr></tbody>
         </table></div>
-        <div class="table-footer"><span>{{ tableLoading ? 'Carregando vendas...' : `Mostrando ${filtered.length ? tablePage * tablePageSize + 1 : 0} a ${tablePage * tablePageSize + filtered.length} de ${tableTotal} pedidos` }}</span><div class="pagination"><button class="page-btn" :disabled="tablePage === 0 || tableLoading" @click="changeTablePage(tablePage - 1)">Anterior</button><button class="page-btn" :disabled="(tablePage + 1) * tablePageSize >= tableTotal || tableLoading" @click="changeTablePage(tablePage + 1)">Próxima</button></div><select v-model.number="tablePageSize" class="select-compact" @change="loadTableOrders()"><option :value="25">25 por página</option><option :value="50">50 por página</option><option :value="100">100 por página</option></select></div>
+        <div v-if="!tableLoading && !tableError" class="table-footer"><span>{{ `Mostrando ${filtered.length ? tablePage * tablePageSize + 1 : 0} a ${filtered.length ? tablePage * tablePageSize + filtered.length : 0} de ${tableTotal} pedidos` }}</span><div class="pagination"><button class="page-btn" :disabled="tablePage === 0" @click="changeTablePage(tablePage - 1)">Anterior</button><button class="page-btn" :disabled="(tablePage + 1) * tablePageSize >= tableTotal" @click="changeTablePage(tablePage + 1)">Próxima</button></div><select v-model.number="tablePageSize" class="select-compact" @change="loadTableOrders()"><option :value="25">25 por página</option><option :value="50">50 por página</option><option :value="100">100 por página</option></select></div>
       </PanelCard>
       <aside>
         <PanelCard v-if="selectedOrder" title="Acompanhamento do pedido" subtitle="Confira as pendências, avance a operação e consulte o histórico.">
@@ -448,8 +521,8 @@ const marketplaceBars = computed(() => {
           <button v-if="canCancelSelectedOrder" class="btn btn--danger order-cancel-button" :disabled="updatingOrderStage" @click="cancelSelectedOrder">Cancelar pedido</button>
           <section v-if="!selectedOrder.marketplaceOrder" class="order-history"><h3>Histórico do pedido</h3><p v-if="orderAuditLoading" class="order-history__empty">Carregando histórico…</p><p v-else-if="orderAuditUnavailable" class="order-history__empty">Histórico indisponível no momento. As ações do pedido continuam funcionando.</p><p v-else-if="!orderHistory.length" class="order-history__empty">Nenhuma mudança de etapa registrada.</p><ol v-else><li v-for="event in orderHistory" :key="event.id"><span>{{event.label}}</span><time>{{formatOrderHistoryDate(event.at)}}</time></li></ol></section>
         </PanelCard>
-        <PanelCard title="Vendas por Status"><DonutChart :segments="statusSegments" :total="formatNumber(ordersSummary?.orderCount || 0)" caption="Pedidos" /></PanelCard>
-        <PanelCard title="Vendas por Marketplace" style="margin-top:12px">
+        <PanelCard v-if="ordersSummary" title="Vendas por Status" :subtitle="periodLabel"><DonutChart :segments="statusSegments" :total="formatNumber(ordersSummary.orderCount || 0)" caption="Pedidos" /></PanelCard>
+        <PanelCard v-if="ordersSummary" title="Vendas por Marketplace" :subtitle="periodLabel" style="margin-top:12px">
           <div class="bar-list"><div v-if="!marketplaceBars.length" class="empty-state"><div><div class="empty-state__icon"><UiIcon name="store"/></div><h3>Nenhuma venda por marketplace</h3><p>Cadastre vendas para preencher este gráfico.</p></div></div><div v-for="bar in marketplaceBars" :key="bar.label" class="bar-row"><span>{{bar.label}}</span><div class="bar-row__track"><div class="bar-row__fill" :style="{width:`${bar.percent}%`,background:bar.color}"/></div><strong>{{ formatCurrency(bar.value) }}</strong></div></div>
         </PanelCard>
       </aside>
@@ -458,6 +531,25 @@ const marketplaceBars = computed(() => {
 </template>
 
 <style scoped>
+.sales-period-action { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-bottom: 12px; }
+.sales-period-action__summary { max-width: 520px; min-width: 0; color: var(--muted); font-size: 12px; line-height: 1.5; text-align: right; overflow-wrap: anywhere; }
+.sales-period-action .btn { flex: 0 0 auto; min-height: 44px; }
+.sales-period-dialog { box-sizing: border-box; width: min(480px, calc(100vw - 32px)); max-width: calc(100vw - 32px); max-height: calc(100dvh - 32px); margin: auto; padding: 24px; overflow: auto; border: 1px solid var(--line); border-radius: 14px; color: var(--text); background: var(--surface); box-shadow: 0 16px 48px rgba(0,0,0,.18); }
+.sales-period-dialog::backdrop { background: rgba(15,23,42,.45); }
+.sales-period-dialog h2 { margin: 0; font-size: 20px; }
+.sales-period-dialog p { color: var(--muted); font-size: 12px; line-height: 1.6; }
+.sales-period-dialog__year { display: grid; gap: 6px; width: 120px; margin: 20px 0; font-size: 12px; font-weight: 600; }
+.sales-period-dialog__year input { box-sizing: border-box; width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; color: inherit; background: var(--surface); font: inherit; }
+.sales-period-dialog__months { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.sales-period-dialog__months legend { margin-bottom: 8px; font-size: 12px; font-weight: 600; }
+.sales-period-dialog__months label { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 44px; font-size: 12px; cursor: pointer; }
+.sales-period-dialog__months input { flex: 0 0 auto; width: 16px; height: 16px; margin: 0; accent-color: var(--blue); }
+.sales-period-dialog__actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+.sales-period-dialog__actions .btn { min-height: 44px; }
+.sales-period-dialog input:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+.sales-load-status { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.sales-load-status--error { color: #a6262f; }
+@media (max-width: 700px) { .sales-period-action { align-items: flex-end; } .sales-period-action__summary { flex: 1; } .sales-period-dialog { padding: 20px; } .sales-period-dialog__months { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .order-tracking-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
 .order-timeline { display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px; margin-bottom: 16px; }
 .order-step { min-width: 0; text-align: center; color: var(--muted); font-size: 9px; }

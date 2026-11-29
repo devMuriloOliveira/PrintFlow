@@ -34,6 +34,18 @@ Impressoras cadastradas manualmente podem ser usadas sem o Agent. Descoberta, co
 
 O build estático comprova compilação do frontend. Não comprova login, permissões, dados persistidos, integração de marketplace, cobrança, deploy na Vercel ou operação de hardware.
 
+## Dashboard por período - 2026-11-29
+
+O Dashboard inicia no mês e ano atuais do navegador. O botão Selecionar abre uma janela para escolher um ou mais meses do mesmo ano; a seleção só é aplicada ao salvar. Indicadores, categorias e desempenho de produtos somam os meses selecionados; os gráficos exibem os meses do ano selecionado. Operação, alertas e metas continuam associados ao estado atual ou a seus próprios períodos. O frontend confere o período retornado e ignora respostas de consultas anteriores.
+
+`npm.cmd --prefix FrontEnd run build` concluiu com 42 rotas pré-renderizadas. Testes locais de lógica com dados simulados cobriram meses não consecutivos, datas com fuso, respostas fora de ordem, cancelamento e seleção vazia. A validação visual, foco e interação em navegador e celular não foram concluídas: a ferramenta de navegador local estava indisponível. O Backend deve ser implantado antes do frontend; não houve publicação ou alteração de dados de produção nesta tarefa.
+
+## Vendas por período - 2026-11-29
+
+A tela de Vendas consulta por padrão o mês atual do navegador. O botão Selecionar abre uma janela para escolher um ou mais meses do mesmo ano; ao salvar, tabela, indicadores e gráficos usam a seleção, a página é reiniciada e o pedido em acompanhamento é desmarcado. A consulta usada para registrar vendas manuais do dia continua independente. Respostas antigas não substituem a seleção nova, e erros oferecem nova tentativa. As opções Dias, Meses e Ano definem o agrupamento do gráfico dentro do período selecionado.
+
+Verificações: `node --test FrontEnd/test/sales-period.test.cjs` passou com oito testes; `npm.cmd --prefix FrontEnd run build` concluiu com 42 rotas pré-renderizadas. Os testes da interface usam respostas simuladas. A ferramenta de navegador local estava indisponível, portanto não foram confirmados layout móvel, foco real e interação visual. Não houve publicação ou alteração de dados de produção; o Backend deve ser disponibilizado antes do frontend.
+
 ## Aplicativo web instalável - 2026-11-27
 
 O frontend inclui `manifest.webmanifest`, ícones PNG de 192 e 512 pixels e ícone Apple de 180 pixels, derivados da marca existente. O manifesto define o nome Filamind, início em `/` e abertura em modo `standalone`. A configuração de cabeçalho em `FrontEnd/nuxt.config.ts` referencia o manifesto e o ícone Apple.
