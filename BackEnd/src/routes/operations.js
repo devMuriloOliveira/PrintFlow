@@ -7,45 +7,50 @@ import { env } from '../config/env.js'
 
 const limitFromUrl = (url) => Math.min(100, Math.max(1, Number(url.searchParams.get('limit') || 25)))
 
-export const handleOperationalNotificationsList = async (req, res, url) => {
-  const user = await getAuthUser(req)
-  if (!user) return sendJson(res, 401, { error: 'Login necessario' })
+export const handleOperationalNotificationsList = async (req, res, url, { getUser = getAuthUser, runQuery = tenantQuery, send = sendJson } = {}) => {
+  const user = await getUser(req)
+  if (!user) return send(res, 401, { error: 'Login necessario' })
 
-  const result = await tenantQuery(user.tenantId, `
+  const rawLimit = Number(url.searchParams.get('limit') || 25)
+  const rawOffset = Number(url.searchParams.get('offset') || 0)
+  const limit = Number.isSafeInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 25
+  const offset = Number.isSafeInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0
+
+  const result = await runQuery(user.tenantId, `
     select id, type, severity, title, message, entity_type, entity_id, read_at, created_at
      from operational_notifications
      where tenant_id = $1 and (recipient_id is null or recipient_id = $3)
-     order by created_at desc
-     limit $2
-  `, [user.tenantId, limitFromUrl(url), String(user.id)])
+     order by created_at desc, id desc
+     limit $2 offset $4
+  `, [user.tenantId, limit, String(user.id), offset])
 
-  return sendJson(res, 200, result.rows.map((row) => ({
+  return send(res, 200, result.rows.map((row) => ({
     id: String(row.id), type: row.type, severity: row.severity, title: row.title,
     message: row.message, entityType: row.entity_type, entityId: row.entity_id,
     readAt: row.read_at, createdAt: row.created_at
   })))
 }
 
-export const handleOperationalNotificationRead = async (req, res, notificationId) => {
-  const user = await getAuthUser(req)
-  if (!user) return sendJson(res, 401, { error: 'Login necessario' })
+export const handleOperationalNotificationRead = async (req, res, notificationId, { getUser = getAuthUser, runQuery = tenantQuery, readBody = readJsonBody, audit = writeAuditEvent, send = sendJson } = {}) => {
+  const user = await getUser(req)
+  if (!user) return send(res, 401, { error: 'Login necessario' })
 
-  await readJsonBody(req).catch(() => ({}))
-  const result = await tenantQuery(user.tenantId, `
+  await readBody(req).catch(() => ({}))
+  const result = await runQuery(user.tenantId, `
     update operational_notifications
        set read_at = coalesce(read_at, now())
-     where tenant_id = $1 and id = $2
+     where tenant_id = $1 and id = $2 and (recipient_id is null or recipient_id = $3)
      returning id
-  `, [user.tenantId, notificationId])
+  `, [user.tenantId, notificationId, String(user.id)])
 
-  if (!result.rowCount) return sendJson(res, 404, { error: 'Notificacao nao encontrada' })
+  if (!result.rowCount) return send(res, 404, { error: 'Notificacao nao encontrada' })
 
-  await writeAuditEvent(user.tenantId, {
+  await audit(user.tenantId, {
     action: 'notification.read', actorType: 'user', actorId: user.id,
     entityType: 'notification', entityId: notificationId
   })
 
-  return sendJson(res, 200, { id: String(notificationId), read: true })
+  return send(res, 200, { id: String(notificationId), read: true })
 }
 
 export const handleOperationalAuditList = async (req, res, url) => {

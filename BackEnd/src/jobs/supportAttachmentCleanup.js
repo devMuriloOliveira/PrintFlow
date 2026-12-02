@@ -1,9 +1,11 @@
 import { rm } from 'node:fs/promises'
 import path from 'node:path'
 import { env } from '../config/env.js'
-import { hasDatabase, query } from '../db/pool.js'
+import { hasDatabase, withPlatformAdmin } from '../db/pool.js'
 
-export const cleanupExpiredSupportAttachments = async ({ runQuery = query, remove = rm, databaseAvailable = hasDatabase } = {}) => {
+const platformQuery = (statement, params = []) => withPlatformAdmin((client) => client.query(statement, params))
+
+export const cleanupExpiredSupportAttachments = async ({ runQuery = platformQuery, remove = rm, databaseAvailable = hasDatabase } = {}) => {
   if (!databaseAvailable) return { removed: 0 }
   const result = await runQuery(`select id, storage_key from tenant_audit_request_attachments where expires_at <= now() and deleted_at is null limit 100`)
   let removed = 0

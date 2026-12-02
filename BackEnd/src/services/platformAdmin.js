@@ -337,7 +337,7 @@ export const verifyDataAccessRequest = async (user, requestId, document) => {
   return { id: requestId, tenantId: request.tenant_id, status: 'approved', expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString() }
 }
 
-export const createApprovedDataAccessChecker = (runQuery = query) => async (user, requestId, tenantId) => {
+export const createApprovedDataAccessChecker = (runQuery = platformQuery) => async (user, requestId, tenantId) => {
   const result = await runQuery(`
     select id from platform_data_access_requests
      where id = $1 and tenant_id = $2 and requested_by = $3 and status = 'approved' and expires_at > now()
@@ -354,7 +354,7 @@ export const requireApprovedDataAccess = createApprovedDataAccessChecker()
 
 export const getTenantAuditReport = async (user, requestId, tenantId, limit = 500, range = {}) => {
   await requireApprovedDataAccess(user, requestId, tenantId)
-  const result = await query(`
+  const result = await platformQuery(`
     select t.name, t.document, access.reason, access.verified_at, access.expires_at
       from (
         select tenant_id, reason, verified_at, expires_at from platform_data_access_requests
@@ -402,7 +402,7 @@ export const listPlatformAdminAudit = async (limit = 100, range = {}, search = '
 }
 
 export const listPlatformSupportHistory = async (user, requestId, limit = 100) => {
-  const result = await query(`
+  const result = await platformQuery(`
     select event.id, event.action, event.target_tenant_id, event.target_resource, event.target_resource_id,
            event.reason, event.details, event.created_at
       from platform_admin_audit_events event

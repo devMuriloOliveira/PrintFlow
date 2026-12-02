@@ -138,7 +138,7 @@ public sealed class AgentRealtimeNotificationClient : IAgentRealtimeNotification
             }
             catch (Exception error)
             {
-                _log?.Invoke($"WebSocket do Agent indisponivel: {error.GetType().Name}: {error.Message}");
+                _log?.Invoke($"WebSocket do Agent indisponivel: {error.GetType().Name}");
             }
             finally
             {
@@ -186,7 +186,7 @@ public sealed class AgentRealtimeNotificationClient : IAgentRealtimeNotification
             try { await streamTask; }
             catch (OperationCanceledException) when (session.IsCancellationRequested && cancellationToken.IsCancellationRequested) { throw; }
             catch (OperationCanceledException) when (session.IsCancellationRequested) { }
-            catch (Exception error) { _log?.Invoke($"SSE do Agent indisponivel: {error.GetType().Name}: {error.Message}"); }
+            catch (Exception error) { _log?.Invoke($"SSE do Agent indisponivel: {error.GetType().Name}"); }
             finally { setConnected(false); }
 
             if (cancellationToken.IsCancellationRequested) break;

@@ -160,8 +160,9 @@ export const buildDashboardSummary = (data = {}, options = {}) => {
   summary.queuePrinters = printers.map((printer) => {
     const printerId = String(printer.id || '')
     const activeJob = activeByPrinter.get(printerId) || null
-    const progress = number(activeJob?.agentLastStatus?.progress)
-    return { id: printerId, name: printer.name, code: printer.code, activeJob, queued: queuedByPrinter.get(printerId) || 0, progress: Number.isFinite(progress) ? progress : 0 }
+    const rawProgress = activeJob?.agentLastStatus?.progress
+    const progress = rawProgress == null || rawProgress === '' ? null : Number(rawProgress)
+    return { id: printerId, name: printer.name, code: printer.code, status: printer.status || '', agentStatus: printer.agentPrinterStatus || '', activeJob, queued: queuedByPrinter.get(printerId) || 0, progress: progress !== null && Number.isFinite(progress) ? progress : null }
   }).sort((a, b) => Number(Boolean(b.activeJob)) - Number(Boolean(a.activeJob)) || b.queued - a.queued).slice(0, 5)
   summary.maintenancePrinters = printers.filter((printer) => /manuten[cç]/i.test(String(printer.status || ''))).map((printer) => ({ name: printer.name }))
   summary.offlinePrinters = printers.filter((printer) => /offline|desconect/i.test(`${printer.status || ''} ${printer.agentPrinterStatus || ''}`)).map((printer) => ({ name: printer.name }))
@@ -297,7 +298,7 @@ const operationalSql = `
   )
   select jsonb_build_object('active', job_counts.active, 'queued', job_counts.queued, 'occupiedPrinters', job_counts.occupied_printers) as job_counts,
     (select count(*)::int from printer_rows) as printer_count,
-    (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'name', name, 'code', code, 'queued', queued,
+    (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'name', name, 'code', code, 'status', status, 'agentStatus', agent_status, 'queued', queued,
       'activeJob', case when active_title is null then null else jsonb_build_object('title', active_title, 'productName', product_name, 'agentLastStatus', coalesce(agent_last_status, '{}'::jsonb)) end)
       order by (active_title is not null) desc, queued desc, created_at desc), '[]'::jsonb) from queue_rows) as queue_printers,
     (select coalesce(jsonb_agg(jsonb_build_object('name', name) order by created_at desc), '[]'::jsonb)
@@ -341,7 +342,11 @@ const mapDatabaseSummary = (analytics, operational, period) => {
   summary.lowStockItems = (analytics.low_stock_items || []).map((item) => ({ id: String(item.id), name: item.name, remaining: number(item.remaining), minStock: number(item.minStock) }))
   summary.jobCounts = { active: Number(operational.job_counts?.active || 0), queued: Number(operational.job_counts?.queued || 0), occupiedPrinters: Number(operational.job_counts?.occupiedPrinters || 0) }
   summary.printerCount = Number(operational.printer_count || 0)
-  summary.queuePrinters = (operational.queue_printers || []).map((printer) => ({ ...printer, id: String(printer.id), progress: number(printer.activeJob?.agentLastStatus?.progress) }))
+  summary.queuePrinters = (operational.queue_printers || []).map((printer) => {
+    const raw = printer.activeJob?.agentLastStatus?.progress
+    const progress = raw == null || raw === '' ? null : Number(raw)
+    return { ...printer, id: String(printer.id), progress: progress !== null && Number.isFinite(progress) ? progress : null }
+  })
   summary.maintenancePrinters = operational.maintenance_printers || []
   summary.offlinePrinters = operational.offline_printers || []
   summary.overdueOrders = (analytics.overdue_orders || []).map((order) => ({ id: decryptField(order.id) }))

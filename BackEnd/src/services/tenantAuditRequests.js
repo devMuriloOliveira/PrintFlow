@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { hasDatabase, query, withTenant } from '../db/pool.js'
+import { hasDatabase, query, withTenant, withPlatformAdmin } from '../db/pool.js'
 import { verifyPassword } from '../auth/password.js'
 import { decryptField } from '../security/crypto.js'
 import { writeAuditEvent } from './operationalEvents.js'
@@ -7,6 +7,7 @@ import { loadAppData } from '../repositories/appDataRepository.js'
 import { env } from '../config/env.js'
 
 const id = () => `support_${randomBytes(16).toString('hex')}`
+const platformQuery = (statement, params = []) => withPlatformAdmin((client) => client.query(statement, params))
 export const generateSupportProtocol = (randomBytesFn = randomBytes) => {
   let protocol = ''
   while (protocol.length < 16) {
@@ -195,7 +196,7 @@ const supportListFilters = (filters = {}) => ({
   offset: Math.min(1000000, Math.max(0, Number(filters.offset) || 0))
 })
 
-export const listPlatformAuditRequests = async (user, filters = {}, runQuery = query) => {
+export const listPlatformAuditRequests = async (user, filters = {}, runQuery = platformQuery) => {
   const selected = supportListFilters(filters)
   const params = [String(user.id)]
   const where = [`(request.chat_assigned_to is null or request.chat_assigned_to = $1 or exists (select 1 from platform_chat_collaborators visible_collaborator where visible_collaborator.request_id = request.id and visible_collaborator.user_id = $1))`]
@@ -242,7 +243,7 @@ export const listPlatformAuditRequests = async (user, filters = {}, runQuery = q
 `, params)).rows.map((row) => ({ ...mapAuditRequestRow(row), chatCollaborators: (row.chat_collaborators || []).map((collaborator) => ({ id: String(collaborator.id), name: clean(decryptField(collaborator.name || ''), 160) })) }))
 }
 
-export const getPlatformSupportContact = async (user, requestId, runQuery = query) => {
+export const getPlatformSupportContact = async (user, requestId, runQuery = platformQuery) => {
   const result = await runQuery(`
     select request.tenant_id, account.name as requester_name, account.email as requester_email
       from tenant_audit_requests request
@@ -262,7 +263,7 @@ export const getPlatformSupportContact = async (user, requestId, runQuery = quer
   }
 }
 
-export const createPlatformPrivacyRequestActions = (runQuery = query) => ({
+export const createPlatformPrivacyRequestActions = (runQuery = platformQuery) => ({
   update: async (user, requestId, payload = {}) => {
     const status = String(payload.status || 'under_review')
     if (!platformRequestStatuses.has(status)) throw new Error('Status de solicitacao invalido.')
@@ -287,7 +288,7 @@ export const createPlatformPrivacyRequestActions = (runQuery = query) => ({
 const platformPrivacyRequestActions = createPlatformPrivacyRequestActions()
 export const updatePlatformSupportRequest = (...args) => platformPrivacyRequestActions.update(...args)
 
-export const createPlatformSupportMetadataActions = (runQuery = query) => ({
+export const createPlatformSupportMetadataActions = (runQuery = platformQuery) => ({
   update: async (user, requestId, payload = {}) => {
     const supportStatus = String(payload.supportStatus || 'in_progress')
     if (!supportStatuses.has(supportStatus)) throw new Error('Status de suporte invalido.')
@@ -347,7 +348,7 @@ export const getPlatformSupportMetrics = async (filters = {}) => {
   const selected = supportListFilters(filters)
   const params = [selected.from || null, selected.to || null]
   const dateClause = `created_at >= coalesce($1::date, '-infinity'::date) and created_at < coalesce($2::date + interval '1 day', 'infinity'::date)`
-  const overview = await query(`
+  const overview = await platformQuery(`
     with base as (
       select request.*,
         (select min(message.created_at) from tenant_audit_request_messages message where message.request_id = request.id and message.sender_type = 'superadmin' and message.visibility = 'public') as first_response_at
@@ -364,15 +365,15 @@ export const getPlatformSupportMetrics = async (filters = {}) => {
       round((extract(epoch from avg(support_resolved_at - created_at)) / 60)::numeric, 1) as average_resolution_minutes
       from base
   `, params)
-  const categoriesResult = await query(`select category, count(*)::int as total from tenant_audit_requests where request_kind = 'support' and ${dateClause} group by category order by total desc`, params)
-  const assigneesResult = await query(`
+  const categoriesResult = await platformQuery(`select category, count(*)::int as total from tenant_audit_requests where request_kind = 'support' and ${dateClause} group by category order by total desc`, params)
+  const assigneesResult = await platformQuery(`
     select request.chat_assigned_to as id, coalesce(nullif(trim(admin.name), ''), 'Superadmin') as name, count(*)::int as total
       from tenant_audit_requests request left join users admin on admin.id::text = request.chat_assigned_to
      where request.request_kind = 'support' and ${dateClause}
      group by request.chat_assigned_to, admin.name order by total desc
   `, params)
-  const tenantsResult = await query(`select tenant_id, count(*)::int as total from tenant_audit_requests where request_kind = 'support' and ${dateClause} group by tenant_id order by total desc limit 20`, params)
-  const privacyResult = await query(`
+  const tenantsResult = await platformQuery(`select tenant_id, count(*)::int as total from tenant_audit_requests where request_kind = 'support' and ${dateClause} group by tenant_id order by total desc limit 20`, params)
+  const privacyResult = await platformQuery(`
     select count(*)::int as total,
       count(*) filter (where due_at is not null and status not in ('closed', 'cancelled', 'expired') and due_at >= now())::int as within_deadline,
       count(*) filter (where due_at is not null and status not in ('closed', 'cancelled', 'expired') and due_at < now())::int as overdue
@@ -393,7 +394,7 @@ export const getPlatformSupportMetrics = async (filters = {}) => {
 export const snoozePlatformSupport = async (user, requestId, until) => {
   const snoozedUntil = new Date(String(until || ''))
   if (Number.isNaN(snoozedUntil.getTime()) || snoozedUntil <= new Date()) throw new Error('Informe uma data futura para a soneca.')
-  const result = await query(`
+  const result = await platformQuery(`
     update tenant_audit_requests
        set support_snoozed_until = $3, updated_at = now()
      where id = $1 and request_kind = 'support' and status not in ('closed', 'cancelled', 'expired')
@@ -405,7 +406,7 @@ export const snoozePlatformSupport = async (user, requestId, until) => {
 }
 
 export const getPlatformPrivacyPortabilityExport = async (requestId) => {
-  const result = await query(`
+  const result = await platformQuery(`
     select id, tenant_id, status, privacy_right
       from tenant_audit_requests
      where id = $1 and request_kind = 'privacy' and privacy_right = 'portability'
@@ -419,7 +420,7 @@ export const getPlatformPrivacyPortabilityExport = async (requestId) => {
 export const mapPlatformAuditMessage = (row) => ({ ...row, body: decryptField(row.body), visibility: row.visibility || 'public' })
 export const platformAuditMessages = async (requestId, range = {}, user = null) => {
   const since = /^\d+$/.test(String(range.since || '').trim()) ? String(range.since).trim() : null
-  const result = await query(`select id, tenant_id, sender_type, sender_id, body, visibility, created_at
+  const result = await platformQuery(`select id, tenant_id, sender_type, sender_id, body, visibility, created_at
     from tenant_audit_request_messages where request_id = $1
       and ($4::text is null or exists (select 1 from tenant_audit_requests request where request.id = $1 and (request.chat_assigned_to = $4 or exists (select 1 from platform_chat_collaborators collaborator where collaborator.request_id = request.id and collaborator.user_id = $4))))
       and ($2::date is null or created_at >= $2::date)
@@ -433,7 +434,7 @@ export const platformAuditMessages = async (requestId, range = {}, user = null) 
 }
 
 export const getPlatformAuditChatReport = async (requestId, range = {}, user = null) => {
-  const request = await query(`
+  const request = await platformQuery(`
     select request.id, protocol.protocol_number, request.tenant_id, request.subject, request.created_at,
            tenant.name as company_name, account.name as requester_name
       from tenant_audit_requests request
@@ -455,7 +456,7 @@ export const getPlatformAuditChatReport = async (requestId, range = {}, user = n
   }
 }
 
-export const createPlatformAuditChatActions = (runQuery = query) => ({
+export const createPlatformAuditChatActions = (runQuery = platformQuery) => ({
   addMessage: async (user, requestId, body) => {
     const visibility = body?.visibility === 'internal' ? 'internal' : 'public'
     const text = typeof body === 'string' ? body : body?.body
@@ -528,7 +529,7 @@ export const createPlatformAuditChatActions = (runQuery = query) => ({
   }
 })
 
-export const createPlatformChatAssignmentActions = (runQuery = query) => ({
+export const createPlatformChatAssignmentActions = (runQuery = platformQuery) => ({
   claim: async (user, requestId) => {
     const result = await runQuery(`
       update tenant_audit_requests
@@ -584,7 +585,7 @@ export const claimPlatformAuditChat = (...args) => platformChatAssignmentActions
 export const transferPlatformAuditChat = (...args) => platformChatAssignmentActions.transfer(...args)
 export const addPlatformChatCollaborator = (...args) => platformChatAssignmentActions.addCollaborator(...args)
 
-export const bulkUpdatePlatformSupport = async (user, requestIds, operation, value = '', runQuery = query) => {
+export const bulkUpdatePlatformSupport = async (user, requestIds, operation, value = '', runQuery = platformQuery) => {
   const ids = Array.from(new Set((Array.isArray(requestIds) ? requestIds : []).map((item) => clean(item, 120)).filter(Boolean))).slice(0, 50)
   if (!ids.length) throw new Error('Selecione pelo menos um atendimento.')
   const action = String(operation || '')
@@ -611,7 +612,7 @@ export const bulkUpdatePlatformSupport = async (user, requestIds, operation, val
   return result.rows
 }
 
-export const autoAssignPlatformSupport = async (requestIds = [], runQuery = query) => {
+export const autoAssignPlatformSupport = async (requestIds = [], runQuery = platformQuery) => {
   const ids = Array.from(new Set((Array.isArray(requestIds) ? requestIds : []).map((item) => clean(item, 120)).filter(Boolean))).slice(0, 50)
   if (!ids.length) throw new Error('Selecione pelo menos um atendimento para distribuir.')
   const candidates = (await runQuery(`select id from tenant_audit_requests where request_kind = 'support' and chat_assigned_to is null and status = any($1::text[]) and id = any($2::text[]) order by created_at asc limit 50`, [AUDIT_CHAT_OPEN_STATUSES, ids])).rows
@@ -622,7 +623,7 @@ export const autoAssignPlatformSupport = async (requestIds = [], runQuery = quer
         from users admin
         join platform_super_admins platform on platform.user_id = admin.id and platform.status = 'active'
        where admin.role = 'platform_super_admin' and admin.status = 'active'
-       order by (select count(*) from tenant_audit_requests load where load.chat_assigned_to = admin.id and load.status = any($1::text[])), admin.id
+       order by (select count(*) from tenant_audit_requests load where load.chat_assigned_to = admin.id::text and load.status = any($1::text[])), admin.id
        limit 1
     `, [AUDIT_CHAT_OPEN_STATUSES])
     if (!admin.rowCount) break

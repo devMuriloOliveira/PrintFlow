@@ -65,7 +65,7 @@ const cancel = () => {
   <div>
     <div class="breadcrumb"><span>Filamentos</span><UiIcon name="chevron" :size="12" /><strong>{{ isEditing ? 'Editar Filamento' : 'Novo Filamento' }}</strong></div>
     <PageHeader :title="isEditing ? 'Editar Filamento' : 'Novo Filamento'" :subtitle="isEditing ? 'Atualize estoque, custo e dados do rolo.' : 'Cadastre um novo rolo de filamento e acompanhe automaticamente seu estoque e custo por grama.'" />
-    <div class="split-layout" style="grid-template-columns:minmax(0,1fr) 330px">
+    <div class="split-layout split-layout--filament-form">
       <form @submit.prevent="save(false)">
         <div class="form-card">
           <h2 class="form-card__title"><UiIcon name="spool" />1. Informações do Filamento</h2>

@@ -80,6 +80,16 @@ test('alerta de estoque usa mínimo configurado por filamento e inclui igualdade
   ])
 })
 
+test('fila informa estado da impressora e nao transforma progresso ausente em zero', () => {
+  const summary = buildDashboardSummary({
+    printers: [{ id: '1', name: 'A', status: 'Manutenção', agentPrinterStatus: 'offline' }],
+    printJobs: [{ printerId: '1', status: 'printing', title: 'Peça' }]
+  })
+  assert.equal(summary.queuePrinters[0].status, 'Manutenção')
+  assert.equal(summary.queuePrinters[0].agentStatus, 'offline')
+  assert.equal(summary.queuePrinters[0].progress, null)
+})
+
 test('consultas agregadas usam parametro de tenant e mapeiam somente o contrato resumido', async () => {
   const calls = []
   const rows = [

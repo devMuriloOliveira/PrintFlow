@@ -253,13 +253,13 @@ export const getMockOrdersPage = (params: { limit?: number; offset?: number; sta
   return { items: rows.slice(offset, offset + limit), total: rows.length, limit, offset }
 }
 
-export const getMockFinancialHistory = (options: { resource?: string; limit?: number; offset?: number } = {}): FinancialHistoryPage => {
+export const getMockFinancialHistory = (options: { resource?: string; search?: string; from?: string; to?: string; limit?: number; offset?: number } = {}): FinancialHistoryPage => {
   const allItems = [
     ...mockProducts.slice(0, 5).map((item, index) => ({ id: `h-prod-${index}`, resource: 'products', resourceId: item.id || '', snapshot: { price: item.price, cost: item.cost, profit: item.profit, margin: item.margin }, source: index ? 'update' : 'create', createdAt: daysAgo(index + 2).toISOString() })),
     ...mockFilaments.slice(0, 3).map((item, index) => ({ id: `h-fil-${index}`, resource: 'filaments', resourceId: item.id || '', snapshot: { cost: item.cost, remaining_weight: item.remaining, initial_weight: item.initial }, source: 'resource', createdAt: daysAgo(index + 8).toISOString() })),
     ...mockMarketplaces.slice(0, 3).map((item, index) => ({ id: `h-mkt-${index}`, resource: 'marketplaces', resourceId: item.id || '', snapshot: { commission: item.commission, fixed: item.fixed, financial: item.financial, ads: item.ads, others: item.others }, source: 'update', createdAt: daysAgo(index + 12).toISOString() }))
   ]
-  const filtered = options.resource ? allItems.filter(item => item.resource === options.resource) : allItems
+  const filtered = allItems.map(item => ({ ...item, resourceName: (item.resource === 'products' ? mockProducts : item.resource === 'filaments' ? mockFilaments : mockMarketplaces).find(candidate => candidate.id === item.resourceId)?.name || '', previousSnapshot: null })).filter(item => (!options.resource || item.resource === options.resource) && (!options.from || item.createdAt.slice(0, 10) >= options.from) && (!options.to || item.createdAt.slice(0, 10) <= options.to) && (!options.search || `${item.resourceName} ${item.resourceId}`.toLocaleLowerCase('pt-BR').includes(options.search.toLocaleLowerCase('pt-BR'))))
   const offset = Number(options.offset || 0)
   const limit = Number(options.limit || 100)
   return { items: filtered.slice(offset, offset + limit), total: filtered.length, limit, offset }

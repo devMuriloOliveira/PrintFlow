@@ -87,7 +87,9 @@ watch(() => route.value.path, path => { if (path === '/relatorios') expandedItem
 </script>
 
 <template>
-  <div v-if="open" class="sidebar-backdrop" @click="emit('close')" />
+  <Transition name="sidebar-backdrop">
+    <div v-if="open" class="sidebar-backdrop" @click="emit('close')" />
+  </Transition>
 
   <aside id="main-sidebar" class="sidebar" :class="{ 'sidebar--open': open }">
     <div class="sidebar__top">

@@ -45,6 +45,12 @@ O frontend do cliente e o portal administrativo são publicados separadamente. A
 | Manual autenticado | Fluxos protegidos com conta de teste | Operação com dados reais sem autorização |
 | Produção | Comportamento do artefato publicado | Não deve ser inferido apenas do build local |
 
+## Cobertura da CI - 2026-11-30
+
+O job `frontend` em `.github/workflows/ci.yml` executa `node --test test/*.test.cjs` antes do build. O job PostgreSQL já isolado também foi configurado para executar explicitamente os testes de consultas de relatórios e dashboard, com papéis de teste e tabelas temporárias. Não foram adicionados lint ou typecheck que os manifests não declaram, nem um novo ambiente de implantação.
+
+Localmente, `node --test FrontEnd/test/*.test.cjs` passou 31 testes, `npm.cmd --prefix FrontEnd run build` concluiu após o ajuste final do seletor de pedidos e `type .github\workflows\ci.yml | node FrontEnd\node_modules\yaml\bin.mjs valid` validou a sintaxe do workflow. A primeira validação do YAML falhou no bloco novo de preparação dos papéis; o bloco foi ajustado e a verificação passou. A execução hospedada da CI e os dois testes PostgreSQL configurados no workflow ainda não foram observados nesta etapa; a sintaxe válida não comprova que os jobs passaram. Os testes de consulta não verificam autenticação HTTP nem RLS.
+
 ## Segurança operacional
 
 ## Identidade visual Filamind - 2026-11-27

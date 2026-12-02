@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const { expenses, expenseSegments, deleteItem, generateRecurringExpenses } = useAppData()
+const { expenses, expenseSegments, deleteItem, generateRecurringExpenses, pending, error, refreshAppData } = useAppData()
 const metrics = useBusinessMetrics()
 const { notify } = useUi()
 const router = useRouter()
@@ -38,8 +38,6 @@ const totalFiltered = computed(() => filtered.value.reduce((total, expense) => t
 const paidTotal = computed(() => filtered.value.filter(expense => expense.status === 'Pago').reduce((total, expense) => total + Number(expense.value || 0), 0))
 const pendingTotal = computed(() => filtered.value.filter(expense => ['Pendente', 'Agendado'].includes(expense.status)).reduce((total, expense) => total + Number(expense.value || 0), 0))
 const cancelledTotal = computed(() => filtered.value.filter(expense => expense.status === 'Cancelado').reduce((total, expense) => total + Number(expense.value || 0), 0))
-const recurring = computed(() => filtered.value.filter(isRecurring).slice(0, 3))
-const recurringTotal = computed(() => recurring.value.reduce((total, item) => total + Number(item.value || 0), 0))
 const daysUntilDue = (value: string) => {
   const date = normalizedDate(value)
   if (!date) return null
@@ -54,6 +52,7 @@ const recurringDueSoon = computed(() => filtered.value
   .filter((item): item is { expense: any; days: number } => item.days !== null && item.days <= 7)
   .sort((a, b) => a.days - b.days)
   .slice(0, 3))
+const recurringTotal = computed(() => recurringDueSoon.value.reduce((total, item) => total + Number(item.expense.value || 0), 0))
 const dueLabel = (days: number) => days < 0 ? `Vencida há ${Math.abs(days)} dia(s)` : days === 0 ? 'Vence hoje' : days === 1 ? 'Vence amanhã' : `Vence em ${days} dias`
 const dueBadgeClass = (days: number) => days <= 0 ? 'badge--red' : 'badge--orange'
 const expensePoints = computed(() => filtered.value.map(expense => Number(expense.value || 0)))
@@ -110,8 +109,11 @@ const generateDue = async () => {
 </script>
 
 <template>
-  <div>
-    <PageHeader title="Despesas" subtitle="Acompanhe e gerencie os gastos lançados pela sua empresa."><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" type="button" :disabled="generating" @click="generateDue"><UiIcon name="calendar" :size="15" />{{ generating ? 'Gerando...' : 'Gerar recorrências vencidas' }}</button><NuxtLink class="btn btn--primary" to="/despesas/nova"><UiIcon name="plus" :size="16" /> Nova despesa</NuxtLink></div></PageHeader>
+  <div :aria-busy="pending">
+    <PageHeader title="Despesas" subtitle="Acompanhe e gerencie os gastos lançados pela sua empresa."><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" type="button" :disabled="generating || pending || Boolean(error)" @click="generateDue"><UiIcon name="calendar" :size="15" />{{ generating ? 'Gerando...' : 'Gerar recorrências vencidas' }}</button><NuxtLink class="btn btn--primary" to="/despesas/nova"><UiIcon name="plus" :size="16" /> Nova despesa</NuxtLink></div></PageHeader>
+    <div v-if="pending" class="empty-state" role="status" aria-live="polite"><div><h3>Carregando despesas</h3><p>Buscando lançamentos e recorrências.</p></div></div>
+    <div v-else-if="error" class="empty-state" role="alert"><div><h3>Não foi possível carregar as despesas</h3><p>Tente novamente para consultar os valores atualizados.</p><button class="btn" type="button" @click="refreshAppData(true)">Tentar novamente</button></div></div>
+    <template v-else>
     <div class="metrics-grid metrics-grid--4">
       <MetricCard label="Despesas no filtro" :value="formatCurrency(totalFiltered)" icon="receipt" note="Lançamentos manuais" color="red" negative :points="expensePoints" />
       <MetricCard label="Recorrentes" :value="formatCurrency(filtered.filter(isRecurring).reduce((total, item) => total + Number(item.value || 0), 0))" icon="calendar" :change="`${metrics.percent(totalFiltered ? filtered.filter(isRecurring).reduce((total, item) => total + Number(item.value || 0), 0) / totalFiltered * 100 : 0)} do filtro`" color="orange" :points="recurringPoints" />
@@ -134,7 +136,7 @@ const generateDue = async () => {
       <div class="field"><label>Até</label><UiDateInput v-model="dateTo" aria-label="Despesas até" /></div>
       <button class="btn" type="button" @click="clearFilters"><UiIcon name="close" :size="15" /> Limpar</button>
     </div>
-    <div class="split-layout" style="grid-template-columns:minmax(0,1fr) 350px">
+    <div class="split-layout split-layout--expenses">
       <PanelCard title="Lista de despesas">
         <div class="table-scroll">
           <table class="data-table">
@@ -168,5 +170,6 @@ const generateDue = async () => {
         </PanelCard>
       </aside>
     </div>
+    </template>
   </div>
 </template>

@@ -161,7 +161,8 @@ public sealed class AgentRuntimeComposition : IAsyncDisposable
             realtime = new { mode = localStatus.RealtimeMode },
             sqlite = new { status = "open", schemaVersion = _operations.SchemaVersion },
             cache = new { files = cache.Files, bytes = cache.Bytes, pinnedFiles = cache.PinnedFiles, temporaryFiles = cache.TemporaryFiles },
-            outbox = new { pending = new { total = counts.Total }, deadLetterEvents, deadLetterProductionMetrics = deadLetterMetrics },
+            outbox = new { pending = new { total = counts.Total, completions = counts.Completions, events = counts.Events, metrics = counts.Metrics }, deadLetterEvents, deadLetterProductionMetrics = deadLetterMetrics },
+            productionMonitoring = new { active = _productionJobMonitors.ActiveMonitorCount, pending = _operations.ListPendingProductionJobMonitors().Count },
             printerHealth = new
             {
                 connected = printerStates.Count(state => state.Status == "connected"),

@@ -48,6 +48,20 @@ if (args.Contains("--bambu-mqtt-local", StringComparer.OrdinalIgnoreCase))
 
 BambuCertificateValidationChecks.Run(Check);
 
+var logTestRoot = Path.Combine(Path.GetTempPath(), "fila-log-contract-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(logTestRoot);
+try
+{
+    var logger = new AgentFileLog(logTestRoot, maxBytes: 160, archiveCount: 2);
+    Check(logger.TryWrite("runtime", "Primeiro evento"), "log grava evento local");
+    Check(File.ReadAllText(Path.Combine(logTestRoot, "host.log")).Contains("[runtime] Primeiro evento"), "log identifica categoria");
+    for (var i = 0; i < 30; i++) Check(logger.TryWrite("host", "Evento de teste " + i), "log aceita gravacao e rotacao");
+    Check(File.Exists(Path.Combine(logTestRoot, "host.log.1")) && File.Exists(Path.Combine(logTestRoot, "host.log.2")) && !File.Exists(Path.Combine(logTestRoot, "host.log.3")), "log limita arquivos rotacionados");
+    var unavailable = new AgentFileLog(Path.Combine(logTestRoot, "absent", "nested"));
+    Check(!unavailable.TryWrite("host", "teste"), "falha de gravacao e informada sem lancar excecao");
+}
+finally { Directory.Delete(logTestRoot, true); }
+
 var untrustedRoot = "SignTool Error: A certificate chain processed, but terminated in a root certificate which is not trusted by the trust provider.\nSignTool Error: Signing verification failed.";
 var runnerUntrustedRoot = "Timestamp: DigiCert Timestamp Responder\nNumber of files successfully Verified: 0\nNumber of warnings: 0\nNumber of errors: 1\nSignTool Error: A certificate chain processed, but terminated in a root\n\tcertificate which is not trusted by the trust provider.";
 Check(NativeProtocol.TryParsePairingCode("fila-agent://pair?code=FILA-PAIR-20261008") == "FILA-PAIR-20261008", "protocolo Fila Agent aceita somente codigo de pareamento valido");
@@ -1467,6 +1481,23 @@ try
             request.Body.Contains("\"actualPrintSeconds\":30", StringComparison.Ordinal));
         Check(pendingProductionJobMonitorCount == 0 && !printPinRemains && completionMetricRequests.Length == 2 && startPrintCompletionMetric,
             $"monitor C# retoma Production Job salvo, detecta fim, envia métricas e libera cache pinado (pending={pendingProductionJobMonitorCount}, pin={printPinRemains}, metrics={completionMetricRequests.Length}, startMetric={startPrintCompletionMetric}; {string.Join(" | ", completionMetricRequests.Select(request => request.Uri.AbsolutePath + " " + request.Body))})");
+
+        printerCommandState = "Printing";
+        var retryMonitor = new ProductionJobMonitorService(printerCommandCloud, printerCommandOperations,
+            printerCommandManager, printerCommandFiles, pollInterval: TimeSpan.FromMilliseconds(20),
+            stablePollInterval: TimeSpan.FromMilliseconds(20), maxPolls: 1, retryInterval: TimeSpan.FromMilliseconds(30));
+        var retryItem = new AgentProductionJobMonitor("print-job-retry", "retry-command", resumedMonitorPrinter, DateTimeOffset.UtcNow);
+        printerCommandOperations.QueueProductionJobMonitor(retryItem);
+        retryMonitor.StartPending(credentials);
+        await Task.Delay(100);
+        Check(printerCommandOperations.ListPendingProductionJobMonitors().Any(item => item.PrintJobId == "print-job-retry") && retryMonitor.ActiveMonitorCount == 1,
+            "monitor esgotado permanece ativo para nova tentativa sem iniciar impressao novamente");
+        printerCommandState = "Finished";
+        for (var attempt = 0; attempt < 200 && printerCommandOperations.ListPendingProductionJobMonitors().Any(item => item.PrintJobId == "print-job-retry"); attempt++)
+            await Task.Delay(10);
+        Check(!printerCommandOperations.ListPendingProductionJobMonitors().Any(item => item.PrintJobId == "print-job-retry") &&
+            printerCommandApiHandler.Requests.Count(request => request.Uri.AbsolutePath.EndsWith("/print-job-retry/metrics", StringComparison.Ordinal)) == 1,
+            "monitor retenta e confirma conclusao apos recuperacao sem reiniciar o Agent");
 
         var disconnected = await DispatchPrinterCommand("{\"command\":{\"id\":\"printer-disconnect\",\"type\":\"disconnect_printer\",\"payload\":{" + octoPrinter + "}}}");
         Check(disconnected.Result!.Value.GetProperty("result").GetProperty("disconnected").GetBoolean() &&

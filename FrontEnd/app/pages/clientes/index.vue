@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const { clients, loadClientOrders, updateItem } = useAppData()
+const { clients, loadClientOrders, updateItem, pending, error, refreshAppData } = useAppData()
 const metrics = useBusinessMetrics()
 const { notify } = useUi()
 const router = useRouter()
@@ -12,6 +12,11 @@ const originFilter = ref('Todos')
 const selectedClientId = ref('')
 const selectedClientOrders = ref<any[]>([])
 const selectedClientOrdersLoading = ref(false)
+const selectedClientOrdersError = ref('')
+const clientOrdersPage = ref(0)
+const clientOrdersTotal = ref(0)
+const clientOrdersPageSize = 25
+let clientOrdersAttemptedPage = 0
 let clientOrdersRequest = 0
 
 const normalizeSearch = (value: unknown) => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
@@ -68,23 +73,53 @@ const editClient = (client: any) => {
   if (client.id) router.push(`/clientes/novo?id=${client.id}`)
 }
 
-const selectClient = async (client: any) => {
-  const nextId = selectedClientId.value === String(client.id || '') ? '' : String(client.id || '')
-  selectedClientId.value = nextId
-  selectedClientOrders.value = []
+const loadClientHistory = async (page = clientOrdersPage.value) => {
+  const clientId = selectedClientId.value
+  if (!clientId || page < 0) return
   const requestId = ++clientOrdersRequest
-  if (!nextId) return
-
+  clientOrdersAttemptedPage = page
   selectedClientOrdersLoading.value = true
+  selectedClientOrdersError.value = ''
   try {
-    const result = await loadClientOrders(nextId)
-    if (requestId === clientOrdersRequest && selectedClientId.value === nextId) selectedClientOrders.value = result.items
+    const result = await loadClientOrders(clientId, { limit: clientOrdersPageSize, offset: page * clientOrdersPageSize })
+    if (requestId !== clientOrdersRequest || selectedClientId.value !== clientId) return
+    if (page > 0 && !result.items.length) {
+      await loadClientHistory(0)
+      return
+    }
+    selectedClientOrders.value = result.items
+    clientOrdersTotal.value = result.total
+    clientOrdersPage.value = page
   } catch (error: any) {
-    notify(error?.data?.error || error?.message || 'Não foi possível carregar o histórico do cliente.', 'info')
+    if (requestId !== clientOrdersRequest || selectedClientId.value !== clientId) return
+    selectedClientOrdersError.value = error?.data?.error || error?.message || 'Não foi possível carregar o histórico do cliente.'
   } finally {
     if (requestId === clientOrdersRequest) selectedClientOrdersLoading.value = false
   }
 }
+
+const retryClientHistory = () => loadClientHistory(clientOrdersAttemptedPage)
+
+const closeClient = () => {
+  ++clientOrdersRequest
+  selectedClientId.value = ''
+  selectedClientOrders.value = []
+  selectedClientOrdersError.value = ''
+  selectedClientOrdersLoading.value = false
+  clientOrdersPage.value = 0
+  clientOrdersTotal.value = 0
+  clientOrdersAttemptedPage = 0
+}
+
+const selectClient = async (client: any) => {
+  const nextId = selectedClientId.value === String(client.id || '') ? '' : String(client.id || '')
+  closeClient()
+  if (!nextId) return
+  selectedClientId.value = nextId
+  await loadClientHistory(0)
+}
+
+onBeforeUnmount(() => { ++clientOrdersRequest })
 
 const setClientStatus = async (client: any, status: 'active' | 'inactive') => {
   if (!client.id) return
@@ -108,12 +143,15 @@ const statusClass = (status: unknown) => {
 </script>
 
 <template>
-  <main class="clients-page">
+  <main class="clients-page" :aria-busy="pending">
     <PageHeader title="Clientes" subtitle="Relacionamento, histórico e valor gerado pelas vendas diretas.">
       <NuxtLink class="btn btn--primary" :to="subscription.isLimitReached('clients') ? subscription.upgradePath : '/clientes/novo'"><UiIcon :name="subscription.isLimitReached('clients') ? 'lock' : 'plus'" :size="16" />{{ subscription.isLimitReached('clients') ? 'Limite atingido · Upgrade' : 'Novo cliente' }}</NuxtLink>
     </PageHeader>
     <PlanLimitNotice resource="clients" label="clientes" remaining-text="Seus clientes atuais, histórico e vendas continuam disponíveis para consulta e edição." />
 
+    <div v-if="pending" class="empty-state" role="status" aria-live="polite"><div><h3>Carregando clientes</h3><p>Buscando cadastros e dados comerciais.</p></div></div>
+    <div v-else-if="error" class="empty-state" role="alert"><div><h3>Não foi possível carregar os clientes</h3><p>Tente novamente para consultar a lista atualizada.</p><button class="btn" type="button" @click="refreshAppData(true)">Tentar novamente</button></div></div>
+    <template v-else>
     <div class="metrics-grid metrics-grid--4 clients-metrics">
       <MetricCard label="Clientes ativos" :value="formatNumber(activeClients.length)" icon="users" :note="`${clients.length - activeClients.length} inativo(s)`" :points="clientOrderPoints" />
       <MetricCard label="Com histórico de compra" :value="formatNumber(clientsWithOrders.length)" icon="receipt" :note="`${clients.length ? Math.round(clientsWithOrders.length / clients.length * 100) : 0}% da base cadastrada`" color="green" :points="clientOrderPoints" />
@@ -137,7 +175,7 @@ const statusClass = (status: unknown) => {
         <div><span class="client-insight__eyebrow">CLIENTE SELECIONADO</span><h2>{{ selectedClient.name }}</h2><p>{{ contactLabel(selectedClient.email) }} · {{ contactLabel(selectedClient.phone) }}</p></div>
         <span class="badge" :class="selectedClient.status === 'inactive' ? 'badge--gray' : 'badge--green'">{{ selectedClient.status === 'inactive' ? 'Inativo' : 'Ativo' }}</span>
         <button class="btn" type="button" @click="editClient(selectedClient)"><UiIcon name="edit" :size="15" />Editar cadastro</button>
-        <button class="row-action" type="button" title="Fechar resumo" @click="selectedClientId = ''"><UiIcon name="close" :size="16" /></button>
+        <button class="row-action" type="button" title="Fechar resumo" @click="closeClient"><UiIcon name="close" :size="16" /></button>
       </header>
 
       <div class="client-insight__stats">
@@ -154,11 +192,13 @@ const statusClass = (status: unknown) => {
         <div><span>Observações</span><strong>{{ selectedClient.notes || 'Nenhuma observação' }}</strong></div>
       </div>
 
-      <div class="client-history">
+      <div class="client-history" :aria-busy="selectedClientOrdersLoading">
         <div class="client-history__heading"><div><span>HISTÓRICO COMERCIAL</span><h3>Vendas diretas vinculadas</h3></div><small>Pedidos cancelados permanecem no histórico operacional.</small></div>
-        <div v-if="selectedClientOrdersLoading" class="client-history__loading"><UiIcon name="refresh" :size="18" />Carregando histórico...</div>
-        <div v-else-if="selectedClientOrders.length" class="table-scroll"><table class="data-table"><thead><tr><th>Pedido</th><th>Data</th><th>Produto</th><th>Qtd.</th><th>Valor</th><th>Status</th></tr></thead><tbody><tr v-for="order in selectedClientOrders" :key="order.dbId || order.id"><td><strong>{{ order.id }}</strong></td><td>{{ order.date }}</td><td>{{ order.product }}</td><td>{{ order.qty }}</td><td>{{ formatCurrency(order.gross) }}</td><td><span class="badge" :class="statusClass(order.status)">{{ order.status }}</span></td></tr></tbody></table></div>
-        <div v-else class="client-history__empty"><span><UiIcon name="receipt" /></span><div><strong>Ainda não há vendas vinculadas</strong><p>Selecione este cliente ao registrar uma venda direta para formar o histórico.</p></div><NuxtLink class="btn btn--compact" to="/vendas/novo">Registrar venda</NuxtLink></div>
+        <div v-if="selectedClientOrdersLoading" class="client-history__loading" role="status"><UiIcon name="refresh" :size="18" />Carregando histórico...</div>
+        <div v-if="selectedClientOrdersError" class="client-history__error" role="alert"><div><strong>Não foi possível carregar o histórico</strong><p>{{ selectedClientOrdersError }}</p></div><button class="btn btn--compact" type="button" @click="retryClientHistory">Tentar novamente</button></div>
+        <div v-if="selectedClientOrders.length" class="table-scroll"><table class="data-table"><thead><tr><th>Pedido</th><th>Data</th><th>Produto</th><th>Qtd.</th><th>Valor</th><th>Status</th></tr></thead><tbody><tr v-for="order in selectedClientOrders" :key="order.dbId || order.id"><td><strong>{{ order.id }}</strong></td><td>{{ order.date }}</td><td>{{ order.product }}</td><td>{{ order.qty }}</td><td>{{ formatCurrency(order.gross) }}</td><td><span class="badge" :class="statusClass(order.status)">{{ order.status }}</span></td></tr></tbody></table></div>
+        <div v-else-if="!selectedClientOrdersLoading && !selectedClientOrdersError" class="client-history__empty"><span><UiIcon name="receipt" /></span><div><strong>{{ clientOrdersTotal ? 'Nenhum pedido nesta página' : 'Ainda não há vendas vinculadas' }}</strong><p>{{ clientOrdersTotal ? 'Volte à página anterior para consultar os pedidos disponíveis.' : 'Selecione este cliente ao registrar uma venda direta para formar o histórico.' }}</p></div><NuxtLink v-if="!clientOrdersTotal" class="btn btn--compact" to="/vendas/novo">Registrar venda</NuxtLink></div>
+        <div v-if="clientOrdersTotal" class="table-footer client-history__pagination"><span>{{ `Mostrando ${selectedClientOrders.length ? clientOrdersPage * clientOrdersPageSize + 1 : 0} a ${clientOrdersPage * clientOrdersPageSize + selectedClientOrders.length} de ${clientOrdersTotal} pedidos` }}</span><div class="pagination" aria-label="Paginação do histórico do cliente"><button class="page-btn" type="button" :disabled="clientOrdersPage === 0 || selectedClientOrdersLoading" @click="loadClientHistory(clientOrdersPage - 1)">Anterior</button><button class="page-btn" type="button" :disabled="(clientOrdersPage + 1) * clientOrdersPageSize >= clientOrdersTotal || selectedClientOrdersLoading" @click="loadClientHistory(clientOrdersPage + 1)">Próxima</button></div></div>
       </div>
     </section>
 
@@ -183,10 +223,13 @@ const statusClass = (status: unknown) => {
         </table>
       </div>
     </PanelCard>
+    </template>
   </main>
 </template>
 
 <style scoped>
+.client-history__error{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;border:1px solid #f0c5c5;border-radius:10px;background:#fff7f7;color:#963c3c;padding:12px;font-size:10px}.client-history__error>div{min-width:0;overflow-wrap:anywhere}.client-history__error p{margin:4px 0 0}.client-history__error .btn{flex-shrink:0}.client-history__pagination{flex-wrap:wrap;gap:10px}.client-history__pagination .pagination{flex-wrap:wrap}.client-history__loading{margin-bottom:10px}
+@media(max-width:480px){.client-history__error{align-items:flex-start;flex-direction:column}}
 .clients-table tbody tr:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
 .clients-page{width:100%}.clients-metrics{margin-bottom:14px}.clients-toolbar{margin-bottom:14px;border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:var(--shadow)}.clients-toolbar__heading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px 0}.clients-toolbar__heading span,.client-insight__eyebrow,.client-history__heading span{display:block;color:var(--blue);font-size:8px;font-weight:800;letter-spacing:.09em}.clients-toolbar__heading strong{display:block;margin-top:3px;color:#253247;font-size:11px}.clients-filters{margin:0;border:0;box-shadow:none}.client-insight{overflow:hidden;margin-bottom:14px;border:1px solid #d7e2f3;border-radius:13px;background:#fff;box-shadow:var(--shadow)}.client-insight__header{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto auto;align-items:center;gap:12px;padding:16px 18px;border-bottom:1px solid #e8edf4;background:linear-gradient(135deg,#fbfdff,#f2f7ff)}.client-insight__avatar{width:46px;height:46px;font-size:14px}.client-insight__header h2{margin:2px 0 3px;color:#172033;font-size:16px}.client-insight__header p{margin:0;color:var(--muted);font-size:9px}.client-insight__stats{display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--line)}.client-insight__stats article{display:grid;gap:4px;padding:14px 18px;border-right:1px solid var(--line)}.client-insight__stats article:last-child{border-right:0}.client-insight__stats span,.client-insight__details>div>span{color:var(--muted);font-size:9px}.client-insight__stats strong{font-size:14px}.client-insight__details{display:grid;grid-template-columns:.7fr 1.5fr 1fr 1.4fr;gap:14px;padding:14px 18px;background:#fbfcfe}.client-insight__details>div{min-width:0}.client-insight__details strong{display:block;overflow-wrap:anywhere;margin-top:4px;color:#2c3a50;font-size:9.5px;line-height:1.45}.client-tags{display:flex!important;flex-wrap:wrap;gap:4px;margin-top:5px}.client-tags em{border-radius:999px;color:#36577d;background:#eaf2fc;padding:3px 7px;font-size:8px;font-style:normal;font-weight:700}.client-history{padding:16px 18px}.client-history__heading{display:flex;align-items:end;justify-content:space-between;gap:14px;margin-bottom:10px}.client-history__heading h3{margin:2px 0 0;font-size:12px}.client-history__heading small{color:var(--muted);font-size:8px}.client-history__loading,.client-history__empty{display:flex;align-items:center;gap:11px;min-height:64px;border:1px dashed #d7e0ec;border-radius:10px;color:var(--muted);background:#fafcff;padding:12px;font-size:9px}.client-history__empty>span{display:grid;width:36px;height:36px;flex:0 0 auto;place-items:center;border-radius:10px;color:var(--blue);background:var(--blue-soft)}.client-history__empty>div{flex:1}.client-history__empty strong{color:#26354a;font-size:10px}.client-history__empty p{margin:3px 0 0}.clients-table tbody tr{cursor:pointer}.clients-table__row--selected td{background:#f2f7ff}.table-product>div strong,.table-product>div small,.client-contact strong,.client-contact small{display:block}.table-product>div small,.client-contact small{color:var(--muted);margin-top:3px;font-size:8px}.client-contact strong{max-width:210px;overflow:hidden;color:#34415c;font-size:9px;text-overflow:ellipsis}.clients-table__actions{display:flex;justify-content:flex-end;gap:5px}.row-action--restore{color:#087b54;background:#e8f8f0}
 @media(max-width:1050px){.client-insight__details{grid-template-columns:1fr 1fr}.client-insight__header{grid-template-columns:auto minmax(0,1fr) auto}.client-insight__header>.btn{grid-column:2}.client-insight__header>.row-action{grid-column:3;grid-row:1}}

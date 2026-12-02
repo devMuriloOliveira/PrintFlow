@@ -1,10 +1,11 @@
 import { env } from '../config/env.js'
-import { hasDatabase, query } from '../db/pool.js'
+import { hasDatabase, withPlatformAdmin } from '../db/pool.js'
 import { writePlatformAdminNotification } from '../services/platformAdminNotifications.js'
 
 const warningMs = () => Math.max(60 * 60 * 1000, Number(env.supportSlaWarningMs) || 24 * 60 * 60 * 1000)
+const platformQuery = (statement, params = []) => withPlatformAdmin((client) => client.query(statement, params))
 
-export const runSupportSlaWatchdog = async ({ now = new Date(), runQuery = query, notify = writePlatformAdminNotification, databaseAvailable = hasDatabase } = {}) => {
+export const runSupportSlaWatchdog = async ({ now = new Date(), runQuery = platformQuery, notify = writePlatformAdminNotification, databaseAvailable = hasDatabase } = {}) => {
   if (!databaseAvailable) return { notified: 0 }
   const warningUntil = new Date(now.getTime() + warningMs())
   const result = await runQuery(`

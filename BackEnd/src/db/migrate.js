@@ -1,6 +1,7 @@
 import {
   hasDatabase,
-  query
+  query,
+  withPlatformAdmin
 } from './pool.js'
 import { env } from '../config/env.js'
 
@@ -50,13 +51,19 @@ const tenantTables = [
   'tenant_subscriptions',
   'tenant_billing_checkouts',
   'tenant_billing_records',
-  'tenant_subscription_events'
+  'tenant_subscription_events',
+  'tenant_audit_requests',
+  'tenant_audit_request_messages',
+  'tenant_audit_request_attachments'
 ]
 const platformTenantTables = new Set([
   'tenant_subscriptions',
   'tenant_billing_checkouts',
   'tenant_billing_records',
-  'tenant_subscription_events'
+  'tenant_subscription_events',
+  'tenant_audit_requests',
+  'tenant_audit_request_messages',
+  'tenant_audit_request_attachments'
 ])
 
 // ======================================================
@@ -2821,7 +2828,7 @@ export const migrate =
       request_id text not null unique,
       issued_at timestamptz not null default now()
     )`)
-    await query(`do $$
+    await withPlatformAdmin((client) => client.query(`do $$
       declare
         target record;
         candidate text;
@@ -2843,7 +2850,7 @@ export const migrate =
             exit when inserted = 1;
           end loop;
         end loop;
-      end $$`)
+      end $$`))
     await query(`create table if not exists tenant_audit_request_messages (
       id bigserial primary key, tenant_id text not null references tenants(id) on delete cascade,
       request_id text not null references tenant_audit_requests(id) on delete cascade,
@@ -2922,17 +2929,17 @@ export const migrate =
       ('macro-lgpd-export', 'Orientacao LGPD', 'A solicitacao relacionada a dados pessoais sera tratada dentro do protocolo e do prazo legal aplicavel.', 'privacy')
       on conflict (name) do nothing`)
     await query(`alter table tenant_audit_request_messages add column if not exists visibility text not null default 'public'`)
-    await query(`update tenant_audit_requests
+    await withPlatformAdmin((client) => client.query(`update tenant_audit_requests
        set support_resolved_at = coalesce(support_resolved_at, updated_at, now()),
            support_reopen_until = coalesce(support_reopen_until, coalesce(support_resolved_at, updated_at, now()) + ($1::int * interval '1 day'))
-     where request_kind = 'support' and support_status = 'resolved'`, [supportReopenWindowDays])
-    await query(`update tenant_audit_requests
+     where request_kind = 'support' and support_status = 'resolved'`, [supportReopenWindowDays]))
+    await withPlatformAdmin((client) => client.query(`update tenant_audit_requests
        set support_status = case
          when status = 'pending' then 'new'
          when status in ('closed', 'cancelled', 'expired') then 'resolved'
          else 'in_progress'
        end
-     where support_status is null or support_status not in ('new','in_progress','waiting_customer','waiting_internal','resolved','reopened')`)
+     where support_status is null or support_status not in ('new','in_progress','waiting_customer','waiting_internal','resolved','reopened')`))
     await query(`do $$ begin
       if exists (select 1 from pg_constraint where conname = 'tenant_audit_requests_support_status_check' and conrelid = 'tenant_audit_requests'::regclass) then
         alter table tenant_audit_requests drop constraint tenant_audit_requests_support_status_check;
@@ -2942,7 +2949,7 @@ export const migrate =
         alter table tenant_audit_request_messages add constraint tenant_audit_request_messages_visibility_check check (visibility in ('public','internal'));
       end if;
     end $$`)
-    await query(`update tenant_audit_requests set request_kind = 'privacy' where category = 'privacy' and request_kind <> 'privacy'`)
+    await withPlatformAdmin((client) => client.query(`update tenant_audit_requests set request_kind = 'privacy' where category = 'privacy' and request_kind <> 'privacy'`))
     await query(`do $$ begin
       if not exists (select 1 from pg_constraint where conname = 'tenant_audit_requests_request_kind_check' and conrelid = 'tenant_audit_requests'::regclass) then
         alter table tenant_audit_requests add constraint tenant_audit_requests_request_kind_check check (request_kind in ('support', 'privacy'));

@@ -11,6 +11,7 @@ const pageSubtitle = computed(() => activeSection.value === 'conexoes'
     ? 'Revise os pedidos recebidos e vincule-os aos produtos.'
     : 'Gerencie seus canais de venda e estruturas de taxas')
 const saleValue = ref(100)
+const showComparison = ref(false)
 const selectedName = ref('Mercado Livre')
 const marketplaceFilter = ref('Todos os canais')
 const marketplaceSearch = ref('')
@@ -24,6 +25,8 @@ const marketplacePage = ref(0)
 const marketplacePageSize = ref(25)
 const marketplaceTotal = ref(0)
 const marketplacePageLoading = ref(false)
+const marketplacePageError = ref('')
+let marketplaceRequestId = 0
 const emptyMarketplace = { name: '', short: '', color: '#1768f2', commission: 0, fixed: 0, financial: 0, ads: 0, others: 0, gross: 0, net: 0, orders: 0, active: false }
 const integrationAvailability = [
   { id: 'mercado_livre', name: 'Mercado Livre', status: 'Disponível', badge: 'badge--green', description: 'OAuth oficial e importação de pedidos disponíveis.' },
@@ -46,9 +49,23 @@ const connectionClass = (marketplace: any) => automaticIntegrationPending(market
   ? 'badge--orange'
   : marketplace.connectionStatus === 'connected' ? 'badge--green' : 'badge--gray'
 const feeRate = (marketplace: any) => marketplace.gross > 0 && marketplace.fees !== undefined ? Number(marketplace.fees || 0) / Number(marketplace.gross) * 100 : Number(marketplace.commission || 0) + Number(marketplace.financial || 0) + Number(marketplace.ads || 0) + Number(marketplace.others || 0)
-const fees = computed(() => selected.value ? ({ commission: saleValue.value*selected.value.commission/100, fixed:selected.value.fixed, financial:saleValue.value*selected.value.financial/100, ads:saleValue.value*selected.value.ads/100, others:saleValue.value*selected.value.others/100 }) : ({ commission: 0, fixed: 0, financial: 0, ads: 0, others: 0 }))
-const net = computed(() => saleValue.value-Object.values(fees.value).reduce((a,b)=>a+b,0))
-const pendingMarketplaceOrders = computed(() => marketplacePageItems.value.filter((order: any) => !['completed', 'fulfilled', 'cancelled', 'canceled', 'refunded'].includes(String(order.fulfillmentStatus || order.printJobStatus || order.status || '').toLowerCase())))
+const validSaleValue = computed(() => Number.isFinite(Number(saleValue.value)) && Number(saleValue.value) > 0)
+const simulationValue = computed(() => validSaleValue.value ? Number(saleValue.value) : 0)
+const configuredFee = (value: unknown) => Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0
+const calculateFees = (marketplace: any) => ({
+  commission: simulationValue.value * (configuredFee(marketplace.commission) / 100),
+  fixed: validSaleValue.value ? configuredFee(marketplace.fixed) : 0,
+  financial: simulationValue.value * (configuredFee(marketplace.financial) / 100),
+  ads: simulationValue.value * (configuredFee(marketplace.ads) / 100),
+  others: simulationValue.value * (configuredFee(marketplace.others) / 100)
+})
+const fees = computed(() => calculateFees(selected.value))
+const net = computed(() => simulationValue.value - Object.values(fees.value).reduce((total, value) => total + value, 0))
+const netPercent = computed(() => validSaleValue.value ? net.value / simulationValue.value * 100 : 0)
+const marketplaceComparison = computed(() => marketplaces.value.map((marketplace: any) => {
+  const totalFees = Object.values(calculateFees(marketplace)).reduce((total, value) => total + value, 0)
+  return { id: marketplace.id, name: marketplace.name, active: marketplace.active, totalFees, net: simulationValue.value - totalFees }
+}))
 const marketplaceConnections = computed(() => marketplaceIntegrations.value.filter((integration: any) => ['mercado_livre', 'shopee'].includes(integration.platform)))
 const marketplacePlatformName = (integration: any) => ({ mercado_livre: 'Mercado Livre', shopee: 'Shopee' }[integration?.platform] || 'Marketplace')
 const editMarketplace = (marketplace: any) => {
@@ -145,19 +162,24 @@ const tokenStatusClass = (integration: any) => ['connected'].includes(integratio
 const formatSyncDate = (value: string | null | undefined) => value ? new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value)) : 'Ainda não sincronizada'
 const formatTokenExpiry = (value: string | null | undefined) => value ? new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value)) : 'não informado'
 const marketplaceOrderLabel = (order: any) => {
+  if (['cancelled', 'canceled'].includes(String(order.status || '').toLowerCase())) return 'Cancelado'
+  if (String(order.status || '').toLowerCase() === 'refunded') return 'Estornado'
+  if (order.fulfillmentStatus === 'fulfilled') return 'Atendimento concluído'
+  if (['completed', 'fulfilled'].includes(String(order.status || '').toLowerCase())) return 'Concluído'
   if (order.requiresReview) return 'Revisão manual necessária'
   if (order.status === 'unpaid') return 'Aguardando pagamento'
   if (order.status === 'pending') return 'Aguardando confirmação'
-  if (order.fulfillmentStatus === 'fulfilled') return 'Atendimento concluído'
   if (order.fulfillmentStatus === 'reserved') return 'Estoque reservado'
   if (order.fulfillmentStatus === 'partial_production') return 'Aguardando produção'
   if (order.fulfillmentStatus === 'awaiting_material') return 'Aguardando material'
   if (order.printJobStatus === 'awaiting_confirmation') return 'Aguardando confirmação'
   if (order.printJobStatus === 'queued') return 'Liberado para fila'
+  if (order.printJobStatus === 'completed') return 'Impressão concluída'
   if (order.printJobStatus) return order.printJobStatus
   return 'Aguardando vínculo'
 }
 const marketplaceOrderBadgeClass = (order: any) => {
+  if (['cancelled', 'canceled', 'refunded'].includes(String(order.status || '').toLowerCase())) return 'badge--red'
   if (order.requiresReview) return 'badge--orange'
   if (order.fulfillmentStatus === 'fulfilled') return 'badge--green'
   if (order.fulfillmentStatus === 'awaiting_material') return 'badge--red'
@@ -166,22 +188,28 @@ const marketplaceOrderBadgeClass = (order: any) => {
   if (order.printJobStatus === 'cancelled') return 'badge--red'
   return 'badge--gray'
 }
+const canLinkMarketplaceOrder = (order: any) => !order.printJobId && !order.fulfillmentPlanId && !order.requiresReview && !['completed', 'fulfilled', 'cancelled', 'canceled', 'refunded'].includes(String(order.status || '').toLowerCase()) && !['completed', 'fulfilled', 'cancelled'].includes(String(order.fulfillmentStatus || '').toLowerCase())
 const loadMarketplacePage = async (reset = true) => {
   if (activeSection.value !== 'pedidos') return
   if (reset) marketplacePage.value = 0
+  const requestId = ++marketplaceRequestId
   marketplacePageLoading.value = true
+  marketplacePageError.value = ''
+  marketplacePageItems.value = []
   try {
     const result = await loadMarketplaceOrdersPage({ limit: marketplacePageSize.value, offset: marketplacePage.value * marketplacePageSize.value })
+    if (requestId !== marketplaceRequestId) return
     marketplacePageItems.value = result.items
     marketplaceTotal.value = result.total
   } catch (error: any) {
-    notify(error?.data?.error || error?.message || 'Nao foi possivel carregar os pedidos do marketplace.', 'info')
-  } finally { marketplacePageLoading.value = false }
+    if (requestId !== marketplaceRequestId) return
+    marketplacePageError.value = error?.data?.error || error?.message || 'Não foi possível carregar os pedidos do marketplace.'
+  } finally { if (requestId === marketplaceRequestId) marketplacePageLoading.value = false }
 }
 const changeMarketplacePage = (page: number) => { const maxPage = Math.max(0, Math.ceil(marketplaceTotal.value / marketplacePageSize.value) - 1); marketplacePage.value = Math.min(Math.max(0, page), maxPage); void loadMarketplacePage(false) }
 const linkOrderProduct = async (order: any) => {
   const productId = selectedProductByOrder[order.id] || order.suggestedProductId || order.mappedProductId || ''
-  if (!order.id || !productId || linkingOrderId.value) return
+  if (!order.id || !productId || linkingOrderId.value || !canLinkMarketplaceOrder(order)) return
   linkingOrderId.value = order.id
   try {
     await linkMarketplaceOrderProduct(order.id, productId)
@@ -208,7 +236,12 @@ watch(() => route.fullPath, () => { void refreshOrdersIfNeeded() })
 <template>
   <div>
     <PageHeader title="Marketplaces" :subtitle="pageSubtitle"><a v-if="activeSection === 'canais'" class="btn btn--primary" href="/marketplaces/novo"><UiIcon name="plus" />Adicionar canal</a><a v-else-if="activeSection === 'conexoes'" class="btn btn--primary" href="/marketplaces/novo"><UiIcon name="plus" />Conectar conta</a></PageHeader>
-    <section v-if="activeSection !== 'pedidos'" class="integration-availability">
+    <nav class="section-tabs" aria-label="Seções de marketplaces">
+      <NuxtLink to="/marketplaces?secao=canais" :class="{ active: activeSection === 'canais' }" :aria-current="activeSection === 'canais' ? 'page' : undefined">Canais e taxas</NuxtLink>
+      <NuxtLink to="/marketplaces?secao=conexoes" :class="{ active: activeSection === 'conexoes' }" :aria-current="activeSection === 'conexoes' ? 'page' : undefined">Contas conectadas</NuxtLink>
+      <NuxtLink to="/marketplaces?secao=pedidos" :class="{ active: activeSection === 'pedidos' }" :aria-current="activeSection === 'pedidos' ? 'page' : undefined">Pedidos</NuxtLink>
+    </nav>
+    <section v-if="activeSection === 'conexoes'" class="integration-availability">
       <header><div><span>INTEGRAÇÕES OFICIAIS</span><h2>Disponibilidade por canal</h2><p>Você pode configurar taxas manualmente em qualquer canal. A importação automática depende da integração oficial.</p></div><span class="integration-availability__legend"><i />{{ integrationAvailability.filter(item => item.status === 'Disponível').length }} integrações disponíveis</span></header>
       <div class="integration-availability__grid">
         <article v-for="item in integrationAvailability" :key="item.id" :class="{ 'is-pending': item.status === 'Em breve' }">
@@ -218,32 +251,18 @@ watch(() => route.fullPath, () => { void refreshOrdersIfNeeded() })
         </article>
       </div>
     </section>
-    <div v-if="activeSection !== 'pedidos'" class="split-layout" style="grid-template-columns:minmax(0,1fr) 330px">
+    <div v-if="activeSection !== 'pedidos'" class="marketplace-layout">
       <div>
-        <div class="metrics-grid metrics-grid--4"><MetricCard label="Canais Cadastrados" :value="formatNumber(marketplaces.length)" icon="store" :change="`${metrics.activeMarketplaces.value} ativos`" :points="marketplaces.map(marketplace => marketplace.active ? 1 : 0)" /><MetricCard label="Taxa Média" :value="metrics.percent(metrics.marketplaceAverageFee.value)" icon="percent" change="Sobre o valor bruto" color="green" :points="marketplaces.map(feeRate)" /><MetricCard label="Maior Receita Líquida" :value="formatCurrency(metrics.bestMarketplace.value?.net || 0)" icon="trend" :change="metrics.bestMarketplace.value?.name || '-'" color="green" :points="marketplaces.map(marketplace => Number(marketplace.net || 0))" /><MetricCard label="Maior Taxa" :value="metrics.percent(metrics.highestFeeMarketplace.value ? feeRate(metrics.highestFeeMarketplace.value) : 0)" icon="percent" :change="metrics.highestFeeMarketplace.value?.name || '-'" color="orange" :points="marketplaces.map(feeRate)" /></div>
-        <PanelCard>
+        <div v-if="activeSection === 'canais'" class="metrics-grid metrics-grid--4"><MetricCard label="Canais Cadastrados" :value="formatNumber(marketplaces.length)" icon="store" :change="`${metrics.activeMarketplaces.value} ativos`" :show-sparkline="false" /><MetricCard label="Taxa Média" :value="metrics.percent(metrics.marketplaceAverageFee.value)" icon="percent" change="Sobre o valor bruto" color="green" :show-sparkline="false" /><MetricCard label="Maior Receita Líquida" :value="formatCurrency(metrics.bestMarketplace.value?.net || 0)" icon="trend" :change="metrics.bestMarketplace.value?.name || '-'" color="green" :show-sparkline="false" /><MetricCard label="Maior Taxa" :value="metrics.percent(metrics.highestFeeMarketplace.value ? feeRate(metrics.highestFeeMarketplace.value) : 0)" icon="percent" :change="metrics.highestFeeMarketplace.value?.name || '-'" color="orange" :show-sparkline="false" /></div>
+        <PanelCard v-if="activeSection === 'canais'" title="Seus canais" subtitle="Acompanhe resultados e consulte as taxas de cada canal.">
           <div class="filters" style="border:0;box-shadow:none;margin:-8px -10px 5px"><div class="field"><label>Canal</label><select v-model="marketplaceFilter"><option v-for="option in marketplaceOptions" :key="option">{{option}}</option></select></div><div class="field field--search"><label>Buscar</label><div class="search-field"><UiIcon name="search" :size="16" /><input v-model="marketplaceSearch" placeholder="Buscar marketplace..."></div></div><button class="btn" type="button" @click="clearMarketplaceFilters"><UiIcon name="close" />Limpar</button></div>
-          <div class="table-scroll">
-            <table class="data-table">
-              <thead><tr><th>Marketplace</th><th>Conexão</th><th>Comissão</th><th>Tarifa Fixa</th><th>Taxa Financeira</th><th>Custo Anúncio</th><th>Outras Tarifas</th><th>Receita Bruta</th><th>Receita Líquida</th><th>Pedidos</th><th>Status</th><th></th></tr></thead>
-              <tbody>
-                <tr v-if="!filteredMarketplaces.length"><td colspan="12"><div class="empty-state"><div><div class="empty-state__icon"><UiIcon name="store" /></div><h3>Nenhum canal encontrado</h3><p>{{ marketplaces.length ? 'Ajuste ou limpe os filtros para visualizar outros canais.' : 'Adicione um canal para configurar taxas e acompanhar resultados.' }}</p><button v-if="marketplaces.length" class="btn" type="button" @click="clearMarketplaceFilters">Limpar filtros</button><NuxtLink v-else class="btn btn--primary" to="/marketplaces/novo">Adicionar canal</NuxtLink></div></div></td></tr>
-                <tr v-for="m in filteredMarketplaces" :key="m.id || m.name">
-                  <td><div class="table-product table-product--editable"><MarketplaceLogo :platform="m.platform" :name="m.name" :short="m.short" :size="28" /><strong>{{m.name}}</strong><button class="row-action row-action--edit" title="Editar marketplace" @click.stop="editMarketplace(m)"><UiIcon name="edit" :size="15" /></button></div></td>
-                  <td><span class="badge" :class="connectionClass(m)">{{ connectionLabel(m) }}</span></td>
-                  <td>{{m.commission}}%</td>
-                  <td>{{formatCurrency(m.fixed)}}</td>
-                  <td>{{m.financial}}%</td>
-                  <td>{{m.ads}}%</td>
-                  <td>{{m.others}}%</td>
-                  <td>{{formatCurrency(m.gross)}}</td>
-                  <td class="money-positive">{{formatCurrency(m.net)}}</td>
-                  <td>{{m.orders}}</td>
-                  <td><button class="switch" :class="{active:m.active}" :disabled="changingMarketplaceId === m.id" :title="m.active ? 'Desativar marketplace' : 'Ativar marketplace'" @click.stop="toggleMarketplace(m)" /></td>
-                  <td><button class="row-action" :disabled="changingMarketplaceId === m.id" title="Excluir marketplace" @click.stop="removeMarketplace(m)"><UiIcon name="close" :size="16" /></button></td>
-                </tr>
-              </tbody>
-            </table>
+          <div v-if="!filteredMarketplaces.length" class="empty-state"><div><div class="empty-state__icon"><UiIcon name="store" /></div><h3>Nenhum canal encontrado</h3><p>{{ marketplaces.length ? 'Ajuste ou limpe os filtros para visualizar outros canais.' : 'Adicione um canal para configurar taxas e acompanhar resultados.' }}</p><button v-if="marketplaces.length" class="btn" type="button" @click="clearMarketplaceFilters">Limpar filtros</button><NuxtLink v-else class="btn btn--primary" to="/marketplaces/novo">Adicionar canal</NuxtLink></div></div>
+          <div v-else class="channel-list">
+            <article v-for="m in filteredMarketplaces" :key="m.id || m.name" class="channel-card">
+              <div class="channel-card__header"><div class="channel-card__identity"><MarketplaceLogo :platform="m.platform" :name="m.name" :short="m.short" :size="36" /><div><strong>{{ m.name }}</strong><div class="channel-card__badges"><span class="badge" :class="connectionClass(m)">{{ connectionLabel(m) }}</span><span class="badge" :class="m.active ? 'badge--green' : 'badge--gray'">{{ m.active ? 'Ativo' : 'Inativo' }}</span></div></div></div><div class="channel-card__actions"><button class="btn btn--compact" type="button" @click="editMarketplace(m)">Editar</button><button class="btn btn--compact" type="button" :disabled="changingMarketplaceId === m.id" @click="toggleMarketplace(m)">{{ m.active ? 'Desativar' : 'Ativar' }}</button><button class="btn btn--compact" type="button" :disabled="changingMarketplaceId === m.id" @click="removeMarketplace(m)">Excluir</button></div></div>
+              <dl class="channel-card__stats"><div><dt>Receita bruta</dt><dd>{{ formatCurrency(m.gross) }}</dd></div><div><dt>Receita líquida</dt><dd class="money-positive">{{ formatCurrency(m.net) }}</dd></div><div><dt>Pedidos</dt><dd>{{ m.orders }}</dd></div></dl>
+              <details class="channel-card__details"><summary>Ver taxas</summary><dl><div><dt>Comissão</dt><dd>{{ m.commission }}%</dd></div><div><dt>Tarifa fixa</dt><dd>{{ formatCurrency(m.fixed) }}</dd></div><div><dt>Taxa financeira</dt><dd>{{ m.financial }}%</dd></div><div><dt>Custo de anúncio</dt><dd>{{ m.ads }}%</dd></div><div><dt>Outras tarifas</dt><dd>{{ m.others }}%</dd></div></dl></details>
+            </article>
           </div>
           <div class="table-footer"><span>Exibindo {{ filteredMarketplaces.length }} de {{ marketplaces.length }} marketplaces</span><div class="pagination"><button class="page-btn active">1</button></div></div>
         </PanelCard>
@@ -271,23 +290,37 @@ watch(() => route.fullPath, () => { void refreshOrdersIfNeeded() })
           <div v-if="!marketplaceConnections.length" class="connection-empty"><span><UiIcon name="store" :size="18" /></span><div><strong>Nenhuma conta conectada</strong><small>Conecte uma conta do Mercado Livre. A Shopee será liberada após a avaliação.</small></div><NuxtLink class="btn btn--compact" to="/marketplaces/novo">Conectar Mercado Livre</NuxtLink></div>
         </PanelCard>
       </div>
-      <aside>
-        <PanelCard title="Simulação de taxas" subtitle="Veja o impacto das taxas em uma venda simulada."><div class="field"><label>Valor da venda</label><input v-model.number="saleValue" type="number"></div><div class="field" style="margin-top:10px"><label>Selecionar marketplace</label><select v-model="selectedName"><option v-for="m in marketplaces" :key="m.name">{{m.name}}</option></select></div><div class="detail-list" style="margin-top:8px"><div class="detail-list__row"><span>Comissão ({{selected.commission}}%)</span><strong>- {{formatCurrency(fees.commission)}}</strong></div><div class="detail-list__row"><span>Tarifa fixa</span><strong>- {{formatCurrency(fees.fixed)}}</strong></div><div class="detail-list__row"><span>Taxa financeira</span><strong>- {{formatCurrency(fees.financial)}}</strong></div><div class="detail-list__row"><span>Custo de anúncio</span><strong>- {{formatCurrency(fees.ads)}}</strong></div><div class="detail-list__row"><span>Outras tarifas</span><strong>- {{formatCurrency(fees.others)}}</strong></div></div><div class="summary-box"><small>Receita Líquida</small><strong class="money-positive" style="display:block;font-size:23px;margin-top:6px">{{formatCurrency(net)}}</strong><span class="badge badge--green" style="margin-top:7px">{{(net/saleValue*100).toFixed(1)}}% do bruto</span></div><button class="btn btn--wide" style="margin-top:12px" @click="notify('Comparação calculada com os canais ativos')">Comparar marketplaces</button></PanelCard>
+      <aside v-if="activeSection === 'canais'">
+        <details class="simulation">
+          <summary>Simular taxas</summary>
+          <PanelCard title="Simulação de taxas" subtitle="Estimativa com as taxas cadastradas, sem custo de produção ou frete.">
+            <div class="field"><label for="simulation-value">Valor da venda</label><input id="simulation-value" v-model.number="saleValue" type="number" min="0.01" step="0.01" :aria-invalid="!validSaleValue" aria-describedby="simulation-value-help"></div>
+            <small id="simulation-value-help" class="simulation-help">{{ validSaleValue ? 'O mesmo valor será usado para comparar todos os canais cadastrados.' : 'Informe um valor maior que zero para simular.' }}</small>
+            <div class="field" style="margin-top:10px"><label for="simulation-channel">Selecionar marketplace</label><select id="simulation-channel" v-model="selectedName" :disabled="!marketplaces.length"><option v-for="m in marketplaces" :key="m.name">{{m.name}}</option></select></div>
+            <div class="detail-list" style="margin-top:8px"><div class="detail-list__row"><span>Comissão ({{selected.commission}}%)</span><strong>- {{formatCurrency(fees.commission)}}</strong></div><div class="detail-list__row"><span>Tarifa fixa</span><strong>- {{formatCurrency(fees.fixed)}}</strong></div><div class="detail-list__row"><span>Taxa financeira</span><strong>- {{formatCurrency(fees.financial)}}</strong></div><div class="detail-list__row"><span>Custo de anúncio</span><strong>- {{formatCurrency(fees.ads)}}</strong></div><div class="detail-list__row"><span>Outras tarifas</span><strong>- {{formatCurrency(fees.others)}}</strong></div></div>
+            <div class="summary-box"><small>Receita líquida estimada</small><strong :class="net < 0 ? 'money-negative' : 'money-positive'" style="display:block;font-size:23px;margin-top:6px">{{formatCurrency(net)}}</strong><span v-if="validSaleValue" class="badge" :class="net < 0 ? 'badge--red' : 'badge--green'" style="margin-top:7px">{{netPercent.toFixed(1)}}% do bruto</span></div>
+            <button class="btn btn--wide" type="button" style="margin-top:12px" :disabled="!validSaleValue || !marketplaces.length" :aria-expanded="showComparison && validSaleValue" aria-controls="marketplace-comparison" @click="showComparison = !showComparison">{{ showComparison ? 'Ocultar comparação' : 'Comparar marketplaces' }}</button>
+            <div v-if="showComparison && validSaleValue" id="marketplace-comparison" class="table-scroll simulation-comparison">
+              <table class="data-table"><caption>Estimativa para {{ formatCurrency(simulationValue) }} por venda</caption><thead><tr><th scope="col">Canal</th><th scope="col">Taxas</th><th scope="col">Receita líquida</th></tr></thead><tbody><tr v-for="channel in marketplaceComparison" :key="channel.id || channel.name"><th scope="row">{{ channel.name }}<small v-if="!channel.active">Inativo</small></th><td>{{ formatCurrency(channel.totalFees) }}</td><td :class="channel.net < 0 ? 'money-negative' : 'money-positive'">{{ formatCurrency(channel.net) }}</td></tr></tbody></table>
+            </div>
+          </PanelCard>
+        </details>
         <PanelCard title="Faturamento por marketplace" style="margin-top:12px"><div class="bar-list"><div v-for="m in marketplaces" :key="m.name" class="bar-row" style="grid-template-columns:75px 1fr auto"><span>{{m.name}}</span><div class="bar-row__track"><div class="bar-row__fill" :style="{width:`${m.gross/(metrics.revenue.value || 1)*100}%`,background:m.color}" /></div><strong>{{formatCurrency(m.gross)}}</strong></div></div></PanelCard>
       </aside>
     </div>
     <PanelCard v-if="activeSection === 'pedidos'" title="Pedidos recebidos dos marketplaces" subtitle="Revise o pedido, confira o SKU e vincule ao produto antes de liberar para impressão." style="margin-top:12px">
-      <div class="table-scroll">
+      <div v-if="marketplacePageError" class="orders-load-error" role="alert"><span>{{ marketplacePageError }}</span><button class="btn btn--compact" type="button" @click="loadMarketplacePage(false)">Tentar novamente</button></div>
+      <div class="table-scroll" :aria-busy="marketplacePageLoading">
         <table class="data-table">
           <thead><tr><th>Pedido</th><th>Canal</th><th>SKU externo</th><th>Produto recebido</th><th>Produto Filamind</th><th>Qtd.</th><th>Valor</th><th>Taxa marketplace</th><th>Frete</th><th>Status</th><th></th></tr></thead>
           <tbody>
-            <tr v-for="order in pendingMarketplaceOrders" :key="order.id">
+            <tr v-for="order in marketplacePageItems" :key="order.id">
               <td><strong>{{ order.externalOrderId || order.id }}</strong></td>
               <td><div class="market-cell"><MarketplaceLogo :platform="order.platform" :name="order.platform" :size="24" /><span>{{ order.platform }}</span></div></td>
               <td>{{ order.externalSku || '-' }}</td>
               <td>{{ order.productName || '-' }}</td>
               <td>
-                <select v-model="selectedProductByOrder[order.id]" :disabled="Boolean(order.printJobId)" style="min-width:190px">
+                <select v-model="selectedProductByOrder[order.id]" :disabled="!canLinkMarketplaceOrder(order)" style="min-width:190px">
                   <option :value="order.mappedProductId || order.suggestedProductId || ''">{{ order.mappedProductName || order.suggestedProductName || 'Selecionar produto' }}</option>
                   <option v-for="product in products" :key="product.id || product.sku" :value="product.id">{{ product.name }} - {{ product.sku }}</option>
                 </select>
@@ -297,14 +330,14 @@ watch(() => route.fullPath, () => { void refreshOrdersIfNeeded() })
               <td>{{ formatCurrency(order.marketplaceFee) }}</td>
               <td>{{ formatCurrency(order.shipping) }}</td>
               <td><span class="badge" :class="marketplaceOrderBadgeClass(order)" :title="order.reviewReason || ''">{{ marketplaceOrderLabel(order) }}</span></td>
-              <td><button v-if="!order.printJobId && !order.fulfillmentPlanId && !order.requiresReview" type="button" class="btn btn--primary" :disabled="linkingOrderId !== '' || !(selectedProductByOrder[order.id] || order.suggestedProductId || order.mappedProductId)" @click="linkOrderProduct(order)">Vincular</button><small v-if="order.requiresReview" style="display:block;color:var(--muted);max-width:160px">{{ order.reviewReason }}</small></td>
+              <td><button v-if="canLinkMarketplaceOrder(order)" type="button" class="btn btn--primary" :disabled="linkingOrderId !== '' || !(selectedProductByOrder[order.id] || order.suggestedProductId || order.mappedProductId)" @click="linkOrderProduct(order)">Vincular</button><small v-if="order.requiresReview" style="display:block;color:var(--muted);max-width:160px">{{ order.reviewReason }}</small></td>
             </tr>
           </tbody>
         </table>
       </div>
-      <div v-if="!pendingMarketplaceOrders.length" style="margin-top:10px;color:var(--muted);font-size:10px">Nenhum pedido de marketplace aguardando revisão.</div>
+      <div v-if="!marketplacePageLoading && !marketplacePageError && !marketplacePageItems.length" style="margin-top:10px;color:var(--muted);font-size:12px">Nenhum pedido de marketplace nesta página.</div>
       <div class="table-footer" style="margin-top:12px">
-        <span>{{ marketplacePageLoading ? 'Carregando pedidos...' : `Exibindo ${marketplaceTotal ? (marketplacePage * marketplacePageSize + 1) : 0}-${Math.min((marketplacePage + 1) * marketplacePageSize, marketplaceTotal)} de ${marketplaceTotal} pedidos` }}</span>
+        <span>{{ marketplacePageLoading ? 'Carregando pedidos...' : marketplacePageError ? 'Pedidos indisponíveis' : `Exibindo ${marketplacePageItems.length ? (marketplacePage * marketplacePageSize + 1) : 0}-${marketplacePageItems.length ? marketplacePage * marketplacePageSize + marketplacePageItems.length : 0} de ${marketplaceTotal} pedidos recebidos` }}</span>
         <div class="pagination">
           <button class="page-btn" type="button" :disabled="marketplacePage === 0 || marketplacePageLoading" @click="changeMarketplacePage(marketplacePage - 1)">Anterior</button>
           <button class="page-btn" type="button" :disabled="(marketplacePage + 1) * marketplacePageSize >= marketplaceTotal || marketplacePageLoading" @click="changeMarketplacePage(marketplacePage + 1)">Próxima</button>
@@ -316,6 +349,10 @@ watch(() => route.fullPath, () => { void refreshOrdersIfNeeded() })
 </template>
 
 <style scoped>
+.simulation-help{display:block;margin-top:6px;color:var(--muted);font-size:12px;line-height:1.5}.simulation-comparison{margin-top:14px}.simulation-comparison caption{text-align:left;padding:0 0 10px;color:var(--muted);font-size:12px}.simulation-comparison th[scope="row"]{white-space:normal;overflow-wrap:anywhere;min-width:100px}.simulation-comparison th small{display:block;color:var(--muted);font-weight:400}.orders-load-error{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px;color:var(--danger,#c0392b);font-size:13px}
+.marketplace-layout{display:grid;gap:14px}.marketplace-layout > *{min-width:0}.channel-list{display:grid;gap:10px}.channel-card{border:1px solid var(--line);border-radius:10px;padding:14px}.channel-card__header,.channel-card__identity,.channel-card__actions,.channel-card__badges{display:flex;align-items:center;gap:8px}.channel-card__header{justify-content:space-between;flex-wrap:wrap}.channel-card__identity{min-width:0}.channel-card__identity strong{font-size:14px;overflow-wrap:anywhere}.channel-card__badges{margin-top:5px;flex-wrap:wrap}.channel-card__actions{flex-wrap:wrap}.channel-card__stats,.channel-card__details dl{display:flex;flex-wrap:wrap;gap:18px;margin:14px 0 0}.channel-card dt{color:var(--muted);font-size:12px}.channel-card dd{margin:4px 0 0;font-size:13px;font-weight:700}.channel-card__details{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}.channel-card__details summary,.simulation>summary{cursor:pointer;color:var(--blue);font-weight:700;font-size:13px}.channel-card__details summary:focus-visible,.simulation>summary:focus-visible{outline:3px solid rgba(23,104,242,.25);outline-offset:3px}.simulation{border:1px solid var(--line);border-radius:10px;background:#fff;padding:14px}.simulation[open]>summary{margin-bottom:12px}.marketplace-layout aside{display:grid;gap:12px}.marketplace-layout aside > *{min-width:0}.marketplace-layout aside > * + *{margin-top:0 !important}
+@media (min-width:1101px){.marketplace-layout aside{grid-template-columns:1fr 1fr;align-items:start}}
+@media (max-width:700px){.channel-card__header{align-items:flex-start;flex-direction:column}.channel-card__actions{width:100%}.channel-card__actions .btn{flex:1;justify-content:center;min-height:40px}.channel-card__stats{gap:12px}.channel-card__stats>div{flex:1 1 100px}}
 .integration-availability{margin-bottom:14px;border:1px solid #d9e5f6;border-radius:13px;background:linear-gradient(135deg,#fbfdff,#f2f7ff);padding:16px}.integration-availability>header{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:12px}.integration-availability>header span:first-child{display:block;color:var(--blue);font-size:8px;font-weight:800;letter-spacing:.09em}.integration-availability h2{margin:3px 0;color:#19243a;font-size:14px}.integration-availability p{margin:0;color:var(--muted);font-size:9px}.integration-availability__legend{display:flex;align-items:center;gap:6px;border:1px solid #d8e4f3;border-radius:999px;color:#47617f;background:rgba(255,255,255,.82);padding:6px 9px;font-size:8px;font-weight:750;white-space:nowrap}.integration-availability__legend i{width:7px;height:7px;border-radius:50%;background:#16a36a;box-shadow:0 0 0 3px rgba(22,163,106,.12)}.integration-availability__grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.integration-availability article{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;border:1px solid #dce7f5;border-radius:10px;background:#fff;padding:10px 11px}.integration-availability article.is-pending{background:#fffdf8}.integration-availability article strong,.integration-availability article small{display:block}.integration-availability article strong{color:#253248;font-size:10px}.integration-availability article small{color:var(--muted);margin-top:3px;font-size:8px;line-height:1.4}.connection-empty{display:flex;align-items:center;gap:10px;border:1px dashed #d4dfed;border-radius:10px;background:#fafcff;padding:12px}.connection-empty>span{display:grid;width:36px;height:36px;flex:0 0 auto;place-items:center;border-radius:9px;color:var(--blue);background:var(--blue-soft)}.connection-empty>div{min-width:0;flex:1}.connection-empty strong,.connection-empty small{display:block}.connection-empty strong{color:#2a374b;font-size:10px}.connection-empty small{color:var(--muted);margin-top:3px;font-size:8px}
 .market-cell{display:flex;align-items:center;gap:8px;white-space:nowrap}
 .connection-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}

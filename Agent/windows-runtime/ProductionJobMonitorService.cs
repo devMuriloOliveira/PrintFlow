@@ -29,11 +29,12 @@ public sealed class ProductionJobMonitorService
     private readonly TimeSpan _pollInterval;
     private readonly TimeSpan _stablePollInterval;
     private readonly int _maxPolls;
+    private readonly TimeSpan _retryInterval;
     private readonly ConcurrentDictionary<string, TaskCompletionSource> _active = new(StringComparer.Ordinal);
 
     public ProductionJobMonitorService(AgentCloudClient cloudClient, AgentLocalOperationsStore operationsStore,
         AgentPrinterConnectionManager printers, AgentPrintFileCache printFiles, Action<string>? log = null,
-        TimeSpan? pollInterval = null, TimeSpan? stablePollInterval = null, int? maxPolls = null)
+        TimeSpan? pollInterval = null, TimeSpan? stablePollInterval = null, int? maxPolls = null, TimeSpan? retryInterval = null)
     {
         _cloudClient = cloudClient ?? throw new ArgumentNullException(nameof(cloudClient));
         _operationsStore = operationsStore ?? throw new ArgumentNullException(nameof(operationsStore));
@@ -44,6 +45,7 @@ public sealed class ProductionJobMonitorService
         _stablePollInterval = stablePollInterval ?? TimeSpan.FromMilliseconds(Math.Max(_pollInterval.TotalMilliseconds,
             ReadPollMilliseconds("FILA_AGENT_PRINT_STABLE_POLL_MS", "PRINTFLOW_PRINT_STABLE_POLL_MS", 15_000)));
         _maxPolls = Math.Max(1, maxPolls ?? ReadMaxPolls(_pollInterval));
+        _retryInterval = retryInterval is { } interval && interval > TimeSpan.Zero ? interval : TimeSpan.FromSeconds(30);
     }
 
     public int ActiveMonitorCount => _active.Count;
@@ -77,13 +79,22 @@ public sealed class ProductionJobMonitorService
     {
         try
         {
-            await MonitorAsync(credentials, monitor, cancellationToken);
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    await MonitorAsync(credentials, monitor, cancellationToken);
+                    return;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (Exception error)
+                {
+                    _log?.Invoke($"Monitor do Production Job {monitor.PrintJobId} permanece salvo e sera retomado: {error.GetType().Name}");
+                    await Task.Delay(_retryInterval, cancellationToken);
+                }
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
-        catch (Exception error)
-        {
-            _log?.Invoke($"Monitor do Production Job {monitor.PrintJobId} permanece salvo para retomada: {error.GetType().Name}: {error.Message}");
-        }
         finally
         {
             _active.TryRemove(monitor.PrintJobId, out _);

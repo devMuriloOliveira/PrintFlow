@@ -1,15 +1,18 @@
 <script setup lang="ts">
 const props = defineProps<{ periodStart: string; periodEnd: string }>()
+const emit = defineEmits<{ filters: [value: { resource: string; type: string; search: string }]; ready: [value: boolean] }>()
 const { loadInventoryOverview } = useAppData()
 const loading = ref(true)
 const movements = ref<any[]>([])
 const total = ref(0)
 const page = ref(0)
 const search = ref('')
+const appliedSearch = ref('')
 const resource = ref('Todos')
 const type = ref('Todos')
 const loadError = ref('')
 const pageSize = 100
+let requestId = 0
 const resourceLabel = (value: string) => value === 'filaments' ? 'Filamento' : 'Produto fabricado'
 const resourceUnit = (value: string) => value === 'filaments' ? 'g' : 'un.'
 const movementLabel = (value: string) => value === 'in' ? 'Entrada' : value === 'out' ? 'Saída' : 'Ajuste'
@@ -19,19 +22,26 @@ const exitCount = computed(() => movements.value.filter(item => item.type === 'o
 const adjustmentCount = computed(() => movements.value.filter(item => item.type === 'adjustment').length)
 
 const load = async (reset = false) => {
-  if (reset) page.value = 0
+  if (reset) { page.value = 0; appliedSearch.value = search.value.trim().slice(0, 80) }
+  const request = ++requestId
+  const applied = { resource: resource.value === 'Todos' ? '' : resource.value, type: type.value === 'Todos' ? '' : type.value, search: appliedSearch.value }
+  emit('ready', false)
   loading.value = true
   loadError.value = ''
   try {
-    const result = await loadInventoryOverview({ from: props.periodStart, to: props.periodEnd, resource: resource.value === 'Todos' ? '' : resource.value, type: type.value === 'Todos' ? '' : type.value, search: search.value.trim(), limit: pageSize, offset: page.value * pageSize })
+    const result = await loadInventoryOverview({ from: props.periodStart, to: props.periodEnd, ...applied, limit: pageSize, offset: page.value * pageSize })
+    if (request !== requestId) return
     movements.value = result.movements
     total.value = result.total
+    emit('filters', applied)
+    emit('ready', true)
   } catch (error: any) {
+    if (request !== requestId) return
     movements.value = []
     total.value = 0
     loadError.value = error?.data?.error || error?.message || 'Não foi possível carregar as movimentações.'
   } finally {
-    loading.value = false
+    if (request === requestId) loading.value = false
   }
 }
 const clearFilters = () => {
@@ -41,6 +51,7 @@ const clearFilters = () => {
   load(true)
 }
 watch(() => [props.periodStart, props.periodEnd], () => load(true), { immediate: true })
+onBeforeUnmount(() => { requestId++ })
 </script>
 
 <template>

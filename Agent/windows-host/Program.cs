@@ -60,6 +60,8 @@ internal sealed class AgentApplicationContext : ApplicationContext
     private readonly bool _testMode;
     private readonly string _version;
     private readonly string _logPath;
+    private readonly AgentFileLog _fileLog;
+    private int _logWriteFailed;
     private readonly Icon _icon;
     private readonly NotifyIcon _notifyIcon;
     private readonly ToolStripMenuItem _statusMenuItem;
@@ -83,6 +85,7 @@ internal sealed class AgentApplicationContext : ApplicationContext
         _version = ReadVersion();
         _logPath = Path.Combine(_agentRoot, "logs");
         Directory.CreateDirectory(_logPath);
+        _fileLog = new AgentFileLog(_logPath);
 
         var iconPath = Path.Combine(_agentRoot, "assets", "fila-agent-icon.ico");
         _icon = File.Exists(iconPath) ? new Icon(iconPath) : SystemIcons.Application;
@@ -117,7 +120,7 @@ internal sealed class AgentApplicationContext : ApplicationContext
         }
         catch (Exception error)
         {
-            WriteLog($"Falha ao iniciar o Agent: {error.Message}");
+            WriteLog($"Falha ao iniciar o Agent: {error.GetType().Name}");
             _notifyIcon.Text = "Fila Agent - erro ao iniciar";
             _notifyIcon.ShowBalloonTip(5_000, "Fila Agent", "Não foi possível iniciar o serviço local. Abra os logs para detalhes.", ToolTipIcon.Error);
             var exitTimer = new System.Windows.Forms.Timer { Interval = 3_000 };
@@ -200,13 +203,13 @@ internal sealed class AgentApplicationContext : ApplicationContext
     {
         try
         {
-            await using var runtime = new AgentRuntimeComposition(configuration, WriteLog);
+            await using var runtime = new AgentRuntimeComposition(configuration, message => WriteLog(message, "runtime"));
             await runtime.RunAsync(cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception error)
         {
-            WriteLog($"Falha no runtime C#: {error.GetType().Name}: {error.Message}");
+            WriteLog($"Falha no runtime C#: {error.GetType().Name}");
             throw;
         }
     }
@@ -216,12 +219,14 @@ internal sealed class AgentApplicationContext : ApplicationContext
         if (_closing) return;
         try
         {
+            if (Interlocked.CompareExchange(ref _logWriteFailed, 2, 1) == 1)
+                _notifyIcon.ShowBalloonTip(5_000, "Fila Agent", "Não foi possível gravar os logs. Verifique o acesso e o espaço em disco.", ToolTipIcon.Warning);
             if (_runtimeTask is null || _runtimeTask.IsCompleted) StartAgentRuntime();
             await RefreshStatusAsync();
         }
         catch (Exception error)
         {
-            WriteLog($"Falha no monitoramento: {error.Message}");
+            WriteLog($"Falha no monitoramento: {error.GetType().Name}");
         }
     }
 
@@ -306,7 +311,7 @@ internal sealed class AgentApplicationContext : ApplicationContext
         }
         catch (Exception error)
         {
-            WriteLog($"Falha ao iniciar verificação de atualização: {error.Message}");
+            WriteLog($"Falha ao iniciar verificação de atualização: {error.GetType().Name}");
             _updateTimer.Interval = (int)UpdateRetryInterval.TotalMilliseconds;
         }
         finally
@@ -321,10 +326,10 @@ internal sealed class AgentApplicationContext : ApplicationContext
         Process.Start(new ProcessStartInfo(_logPath) { UseShellExecute = true });
     }
 
-    private void WriteLog(string message)
+    private void WriteLog(string message, string category = "host")
     {
-        try { File.AppendAllText(Path.Combine(_logPath, "host.log"), $"{DateTime.UtcNow:o} {message}{Environment.NewLine}"); }
-        catch { }
+        if (_fileLog.TryWrite(category, message)) Interlocked.Exchange(ref _logWriteFailed, 0);
+        else Interlocked.CompareExchange(ref _logWriteFailed, 1, 0);
     }
 
     protected override void ExitThreadCore()
@@ -338,8 +343,8 @@ internal sealed class AgentApplicationContext : ApplicationContext
         {
             if (_runtimeTask is not null) _runtimeTask.Wait(TimeSpan.FromSeconds(8));
         }
-        catch (AggregateException error) { WriteLog($"Erro ao encerrar runtime C#: {error.GetBaseException().Message}"); }
-        catch (Exception error) { WriteLog($"Erro ao aguardar encerramento do runtime C#: {error.Message}"); }
+        catch (AggregateException error) { WriteLog($"Erro ao encerrar runtime C#: {error.GetBaseException().GetType().Name}"); }
+        catch (Exception error) { WriteLog($"Erro ao aguardar encerramento do runtime C#: {error.GetType().Name}"); }
         if (_runtimeTask?.IsCompleted == true) _runtimeCancellation?.Dispose();
         _runtimeCancellation = null;
         _notifyIcon.Visible = false;

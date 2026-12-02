@@ -4,13 +4,13 @@ import { hasDatabase, withTenant } from '../db/pool.js'
 import { sendBuffer, sendJson, sendText } from '../http/response.js'
 import { writeAuditEvent } from '../services/operationalEvents.js'
 import { decryptField } from '../security/crypto.js'
-import { getReportSummary, normalizeReportSummaryOptions } from '../repositories/reportSummaryRepository.js'
+import { getReportSummary, loadReportSummaryWithClient, normalizeReportSummaryOptions } from '../repositories/reportSummaryRepository.js'
 
 const csvCell = (value) => `"${String(value ?? '').replace(/"/g, '""').replace(/[\r\n]+/g, ' ')}"`
 const dateValue = (value, fallback) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || '')) ? String(value) : fallback
 const filenameDate = () => new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')
 
-const loadReport = async (tenantId, filters, section = 'complete') => withTenant(tenantId, async (client) => {
+export const loadReportWithClient = async (client, tenantId, filters, section = 'complete') => {
   const selected = (name) => section === 'complete' || section === name
   const queryWhen = (enabled, text, params) => enabled ? client.query(text, params) : Promise.resolve({ rows: [] })
   const ordersParams = [tenantId, filters.from, filters.to]
@@ -46,7 +46,7 @@ const loadReport = async (tenantId, filters, section = 'complete') => withTenant
       order by sr.order_date, sr.id
     `, ordersParams),
     queryWhen(selected('financeiro'), `select to_char(e.expense_date, 'YYYY-MM-DD') as date, e.description, e.category, e.supplier, e.amount, e.payment, e.recurrence, e.status, to_char(e.next_due_date, 'YYYY-MM-DD') as next_due_date, e.notes from expenses e where ${expenseWhere.join(' and ')} order by e.expense_date, e.id`, expensesParams),
-    queryWhen(selected('produtos'), `select name, sku, category, price, cost, profit, margin from products where tenant_id = $1 order by name`, [tenantId]),
+    queryWhen(section === 'complete', `select name, sku, category, price, cost, profit, margin from products where tenant_id = $1 order by name`, [tenantId]),
     queryWhen(section === 'complete', `select name, maker, material, type, color, initial_weight, remaining_weight, min_stock_weight, cost, supplier, purchase_date, status from filaments where tenant_id = $1 order by name`, [tenantId]),
     queryWhen(section === 'complete', `select name, code, maker, model, power_w, accumulated_hours, status, location, volume, default_filament from printers where tenant_id = $1 order by name`, [tenantId]),
     queryWhen(section === 'complete', `select name, platform, commission, fixed, financial, ads, others, active, connection_status from marketplaces where tenant_id = $1 order by name`, [tenantId]),
@@ -54,14 +54,17 @@ const loadReport = async (tenantId, filters, section = 'complete') => withTenant
     queryWhen(section === 'complete', `select name, current_value, target_value, status, period_start, period_end from goals where tenant_id = $1 order by created_at`, [tenantId]),
     queryWhen(section === 'complete', `select j.title, j.source, j.quantity, j.priority, j.status, j.scheduled_at, j.started_at, j.completed_at, coalesce(p.name, j.title) as product from print_jobs j left join products p on p.id = j.product_id and p.tenant_id = j.tenant_id where j.tenant_id = $1 order by j.created_at`, [tenantId]),
     queryWhen(section === 'complete', `select platform, connection_name, status, token_expires_at, last_sync_at, last_error from marketplace_integrations where tenant_id = $1 order by created_at`, [tenantId]),
-    queryWhen(selected('estoque'), `select coalesce(f.name, p.name, '') as resource_name, im.resource, im.movement_type, im.quantity, im.previous_quantity, im.resulting_quantity, im.reason, im.created_at from inventory_movements im left join filaments f on im.resource = 'filaments' and f.id = im.resource_id and f.tenant_id = im.tenant_id left join products p on im.resource = 'products' and p.id = im.resource_id and p.tenant_id = im.tenant_id where im.tenant_id = $1 and im.created_at >= $2::date and im.created_at < ($3::date + interval '1 day') order by im.created_at`, [tenantId, filters.from, filters.to]),
+    queryWhen(selected('estoque'), `select coalesce(p.name, f.name, '') as resource_name, im.resource, im.movement_type, im.quantity, im.previous_quantity, im.resulting_quantity, im.reason, im.created_at from inventory_movements im left join filaments f on im.resource = 'filaments' and f.id = im.resource_id and f.tenant_id = im.tenant_id left join products p on im.resource = 'products' and p.id = im.resource_id and p.tenant_id = im.tenant_id where im.tenant_id = $1 and im.created_at >= $2::date and im.created_at < ($3::date + interval '1 day') and ($4::text is null or im.resource = $4) and ($5::text is null or im.movement_type = $5) and ($6::text is null or coalesce(p.name, f.name, '') ilike $6 or coalesce(im.reason, '') ilike $6) order by im.created_at desc, im.id desc`, [tenantId, filters.from, filters.to, filters.inventoryResource || null, filters.inventoryType || null, filters.inventorySearch ? `%${filters.inventorySearch}%` : null]),
     queryWhen(section === 'complete', `select name, price_per_kg, weight, duration_minutes, energy_enabled, energy_rate, watts, margin, direct_cost, suggested_price, created_at from calculator_simulations where tenant_id = $1 and created_at >= $2::date and created_at < ($3::date + interval '1 day') order by created_at`, [tenantId, filters.from, filters.to]),
-    queryWhen(selected('historico'), `select resource, resource_id, snapshot, source, created_at from financial_history where tenant_id = $1 and created_at >= $2::date and created_at < ($3::date + interval '1 day') order by created_at`, [tenantId, filters.from, filters.to])
+    queryWhen(selected('historico'), `select h.resource, h.resource_id, h.snapshot, h.source, h.created_at from financial_history h left join products p on h.resource = 'products' and p.id::text = h.resource_id and p.tenant_id = h.tenant_id left join filaments f on h.resource = 'filaments' and f.id::text = h.resource_id and f.tenant_id = h.tenant_id left join printers pr on h.resource = 'printers' and pr.id::text = h.resource_id and pr.tenant_id = h.tenant_id left join marketplaces m on h.resource = 'marketplaces' and m.id::text = h.resource_id and m.tenant_id = h.tenant_id where h.tenant_id = $1 and h.created_at >= $2::date and h.created_at < ($3::date + interval '1 day') and ($4::text is null or h.resource = $4) and ($5::text is null or coalesce(p.name, f.name, pr.name, m.name, '') ilike $5 or h.resource_id ilike $5) order by h.created_at desc, h.id desc`, [tenantId, filters.from, filters.to, filters.historyResource || null, filters.historySearch ? `%${filters.historySearch}%` : null])
   ])
+  const productPerformance = section === 'produtos'
+    ? (await loadReportSummaryWithClient(client, tenantId, { ...filters, section: 'financeiro' })).products
+    : null
   return {
     orders: orders.rows,
     expenses: expenses.rows,
-    products: filters.product ? products.rows.filter((row) => row.name === filters.product) : products.rows,
+    products: productPerformance || (filters.product ? products.rows.filter((row) => row.name === filters.product) : products.rows),
     filaments: filaments.rows,
     printers: printers.rows,
     marketplaces: marketplaces.rows,
@@ -73,7 +76,8 @@ const loadReport = async (tenantId, filters, section = 'complete') => withTenant
     simulations: simulations.rows,
     history: history.rows
   }
-})
+}
+const loadReport = (tenantId, filters, section) => withTenant(tenantId, (client) => loadReportWithClient(client, tenantId, filters, section))
 
 const summaryRows = (report) => {
   const sum = (field, rows) => rows.reduce((total, row) => total + Number(row[field] || 0), 0)
@@ -90,6 +94,11 @@ export const csvReport = (report, filters, section = 'complete') => {
     for (const row of report.orders) lines.push([row.date, row.channel, row.marketplace, row.product, row.quantity, row.gross, row.fee, row.shipping, row.net, row.profit])
   }
   const appendProducts = () => {
+    if (section === 'produtos') {
+      lines.push([], ['Produtos'], ['Nome', 'SKU', 'Pedidos', 'Quantidade', 'Faturamento', 'Lucro registrado'])
+      for (const row of report.products) lines.push([row.name, row.sku, row.orders, row.quantity, row.revenue, row.profit])
+      return
+    }
     lines.push([], ['Produtos'], ['Nome', 'SKU', 'Categoria', 'Preco', 'Custo', 'Lucro', 'Margem'])
     for (const row of report.products) lines.push([row.name, row.sku, row.category, row.price, row.cost, row.profit, row.margin])
   }
@@ -149,7 +158,9 @@ export const workbookReport = async (report, filters, section = 'complete') => {
     sheet.autoFilter = { from: { row: 4, column: 1 }, to: { row: 4, column: columns.length } }; sheet.getRow(4).height = 24
   }
   const addSalesSheet = () => addSheet('Vendas', [['Data', 'date'], ['Canal', 'channel'], ['Marketplace', 'marketplace'], ['Produto', 'product'], ['Quantidade', 'quantity'], ['Bruto', 'gross'], ['Taxas', 'fee'], ['Frete', 'shipping'], ['Liquido', 'net'], ['Lucro', 'profit']], report.orders)
-  const addProductsSheet = () => addSheet('Produtos', [['Nome', 'name'], ['SKU', 'sku'], ['Categoria', 'category'], ['Preco', 'price'], ['Custo', 'cost'], ['Lucro', 'profit'], ['Margem', 'margin']], report.products)
+  const addProductsSheet = () => addSheet('Produtos', section === 'produtos'
+    ? [['Nome', 'name'], ['SKU', 'sku'], ['Pedidos', 'orders'], ['Quantidade', 'quantity'], ['Faturamento', 'revenue'], ['Lucro registrado', 'profit']]
+    : [['Nome', 'name'], ['SKU', 'sku'], ['Categoria', 'category'], ['Preco', 'price'], ['Custo', 'cost'], ['Lucro', 'profit'], ['Margem', 'margin']], report.products)
   if (section === 'financeiro' || section === 'complete') {
     const summary = summaryRows(report).slice(1).map(([label, value]) => ({ Indicador: label, Valor: value }))
     addSheet('Resumo', [['Indicador', 'Indicador'], ['Valor', 'Valor']], summary)
@@ -183,6 +194,11 @@ export const handleFinancialReportExport = async (req, res, url) => {
   if (!hasDatabase) return sendJson(res, 501, { error: 'Exportacao exige banco de dados.' })
   const now = new Date(); const currentYear = String(now.getFullYear())
   const filters = { from: dateValue(url.searchParams.get('from'), `${currentYear}-01-01`), to: dateValue(url.searchParams.get('to'), now.toISOString().slice(0, 10)), marketplace: String(url.searchParams.get('marketplace') || ''), product: String(url.searchParams.get('product') || ''), category: String(url.searchParams.get('category') || ''), channel: ['direct', 'marketplace'].includes(url.searchParams.get('channel')) ? url.searchParams.get('channel') : '' }
+  filters.inventoryResource = ['filaments', 'products'].includes(url.searchParams.get('inventoryResource')) ? url.searchParams.get('inventoryResource') : ''
+  filters.inventoryType = ['in', 'out', 'adjustment'].includes(url.searchParams.get('inventoryType')) ? url.searchParams.get('inventoryType') : ''
+  filters.inventorySearch = String(url.searchParams.get('inventorySearch') || '').trim().slice(0, 80)
+  filters.historyResource = ['products', 'filaments', 'printers', 'marketplaces'].includes(url.searchParams.get('historyResource')) ? url.searchParams.get('historyResource') : ''
+  filters.historySearch = String(url.searchParams.get('historySearch') || '').trim().slice(0, 80)
   if (filters.from > filters.to) return sendJson(res, 400, { error: 'Periodo invalido' })
   const format = url.searchParams.get('format') === 'xlsx' ? 'xlsx' : 'csv'
   const section = ['financeiro', 'produtos', 'estoque', 'historico'].includes(url.searchParams.get('section')) ? url.searchParams.get('section') : 'financeiro'

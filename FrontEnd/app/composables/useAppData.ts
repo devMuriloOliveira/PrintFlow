@@ -157,7 +157,7 @@ export type DashboardSummary = {
   goals: Goal[]
   jobCounts: { active: number; queued: number; occupiedPrinters: number }
   printerCount: number
-  queuePrinters: Array<{ id: string; name: string; code: string; queued: number; progress: number; activeJob: null | { title?: string; productName?: string; agentLastStatus?: Record<string, unknown> } }>
+  queuePrinters: Array<{ id: string; name: string; code: string; status?: string; agentStatus?: string; queued: number; progress: number | null; activeJob: null | { title?: string; productName?: string; agentLastStatus?: Record<string, unknown> } }>
   maintenancePrinters: Array<{ name: string }>
   offlinePrinters: Array<{ name: string }>
   overdueOrders: Array<{ id: string }>
@@ -339,7 +339,7 @@ const mockDashboardSummary = (source: AppData, period: { year: number; months: n
   const activeByPrinter = new Map<string, PrintJob>(), queuedByPrinter = new Map<string, number>()
   for (const job of activeJobs) { const id = String(job.printerId || ''); if (!activeByPrinter.has(id)) activeByPrinter.set(id, job) }
   for (const job of queuedJobs) { const id = String(job.printerId || ''); queuedByPrinter.set(id, (queuedByPrinter.get(id) || 0) + 1) }
-  summary.queuePrinters = source.printers.map(printer => { const id = String(printer.id || ''); const activeJob = activeByPrinter.get(id) || null; return { id, name: printer.name, code: printer.code, activeJob, queued: queuedByPrinter.get(id) || 0, progress: Number((activeJob?.agentLastStatus as any)?.progress || 0) } }).sort((a, b) => Number(Boolean(b.activeJob)) - Number(Boolean(a.activeJob)) || b.queued - a.queued).slice(0, 5)
+  summary.queuePrinters = source.printers.map(printer => { const id = String(printer.id || ''); const activeJob = activeByPrinter.get(id) || null; const raw = (activeJob?.agentLastStatus as any)?.progress; const progress = raw == null || raw === '' ? null : Number(raw); return { id, name: printer.name, code: printer.code, status: printer.status || '', agentStatus: printer.agentPrinterStatus || '', activeJob, queued: queuedByPrinter.get(id) || 0, progress: progress !== null && Number.isFinite(progress) ? progress : null } }).sort((a, b) => Number(Boolean(b.activeJob)) - Number(Boolean(a.activeJob)) || b.queued - a.queued).slice(0, 5)
   summary.maintenancePrinters = source.printers.filter(printer => /manuten[cç]/i.test(String(printer.status || ''))).map(printer => ({ name: printer.name }))
   summary.offlinePrinters = source.printers.filter(printer => /offline|desconect/i.test(`${printer.status || ''} ${printer.agentPrinterStatus || ''}`)).map(printer => ({ name: printer.name }))
   const now = Date.now()
@@ -381,7 +381,7 @@ export type BackupStatus = {
 export type SupportRequest = { id: string; protocolNumber: string; status: string; supportStatus?: 'new' | 'in_progress' | 'waiting_customer' | 'waiting_internal' | 'resolved' | 'reopened'; subject: string; category: string; requestKind?: 'support' | 'privacy'; privacyRight?: string; priority: string; requesterRole: string; reason: string; scope: { entityType?: string; entityId?: string }; responsibleId?: string | null; responsibleName?: string; dueAt?: string | null; supportFirstResponseDueAt?: string | null; supportResolutionDueAt?: string | null; supportReopenUntil?: string | null; supportReopenedAt?: string | null; supportParentRequestId?: string | null; decision?: 'approved' | 'rejected' | null; reviewReason?: string; expiresAt?: string | null; chatOpenedAt?: string | null; chatClosedAt?: string | null; createdAt: string; updatedAt?: string }
 export type SupportMessage = { id: string; senderType: 'requester' | 'support'; body: string; createdAt: string }
 export type SupportAttachment = { id: string; requestId: string; originalName: string; mimeType: string; sizeBytes: number; expiresAt: string; createdAt: string }
-export type FinancialHistoryEntry = { id: string; resource: string; resourceId: string; snapshot: Record<string, any>; source: string; createdAt: string }
+export type FinancialHistoryEntry = { id: string; resource: string; resourceId: string; resourceName?: string; previousSnapshot?: Record<string, any> | null; snapshot: Record<string, any>; source: string; createdAt: string }
 export type CalculatorSimulation = { id: string; name: string; pricePerKg: number; weight: number; durationMinutes: number; energyEnabled: boolean; energyRate: number; watts: number; margin: number; directCost: number; suggestedPrice: number; snapshot: Record<string, any>; createdAt: string }
 export type InventoryMovement = { id: string; type: 'in' | 'out' | 'adjustment'; quantity: number; previousQuantity: number; resultingQuantity: number; reason: string; createdAt: string }
 export type ProductInventory = { id: string; name: string; sku: string; price: number; cost: number; weight: number; quantity: number; reservedQuantity: number; status: string; updatedAt?: string | null }
@@ -403,6 +403,8 @@ export const useAppData = () => {
   const route = useRoute()
   const data = useState<AppData>('app-data', emptyData)
   const pending = useState('app-data-pending', () => false)
+  const activeLoadId = useState('app-data-active-load-id', () => 0)
+  const activeLoadKey = useState('app-data-active-load-key', () => '')
   const loaded = useState('app-data-loaded', () => false)
   const loadedTenant = useState('app-data-loaded-tenant', () => '')
   const loadedAt = useState('app-data-loaded-at', () => 0)
@@ -410,6 +412,9 @@ export const useAppData = () => {
   const scopeCache = useState<Record<string, { data: AppData; loadedAt: number }>>('app-data-scope-cache', () => ({}))
   const error = useState<string | null>('app-data-error', () => null)
   const goals = useState<Goal[]>('goals', () => [])
+  const goalsRevision = useState('goals-revision', () => 0)
+  const resourceRevision = useState('app-data-resource-revision', () => 0)
+  const mockGoals = useState<Goal[]>('mock-goals', () => mockEnabled ? cloneMock(mockAppData).goals || [] : [])
   let appDataAbortController: AbortController | null = null
   let appDataRequestSequence = 0
 
@@ -457,7 +462,9 @@ export const useAppData = () => {
 
   const loadAppData = async (force = false) => {
     if (mockEnabled) {
+      activeLoadId.value++
       const nextData = cloneMock(mockAppData)
+      nextData.goals = mockGoals.value
       data.value = nextData
       goals.value = nextData.goals || []
       loaded.value = true
@@ -472,17 +479,23 @@ export const useAppData = () => {
     const scope = resourceScopeForRoute()
     const scopeKey = scope === null ? 'all' : scope.slice().sort().join(',') || 'empty'
     const cacheKey = `${tenantId.value}:${scopeKey}`
+    const requestTenant = tenantId.value
+    const requestRoute = route.fullPath
     const cachedScope = scopeCache.value[cacheKey]
     if (!force && cachedScope && Date.now() - cachedScope.loadedAt < cacheTtlMs) {
+      activeLoadId.value++
       data.value = cachedScope.data
       loaded.value = true
       loadedTenant.value = tenantId.value
       loadedAt.value = cachedScope.loadedAt
       loadedScope.value = scopeKey
       goals.value = data.value.goals || []
+      pending.value = false
+      error.value = null
       return data.value
     }
     if (scope !== null && scope.length === 0) {
+      activeLoadId.value++
       const nextData = emptyData()
       const now = Date.now()
       data.value = nextData
@@ -497,10 +510,24 @@ export const useAppData = () => {
       return data.value
     }
     if (!force && loaded.value && loadedTenant.value === tenantId.value && loadedScope.value === scopeKey && Date.now() - loadedAt.value < cacheTtlMs) return data.value
-    const inFlight = process.client && !force ? appDataInFlight.get(cacheKey) : null
+    const revisionAtRequest = goalsRevision.value
+    const resourceRevisionAtRequest = resourceRevision.value
+    const requestIsCurrent = () => tenantId.value === requestTenant && route.fullPath === requestRoute
+    const preserveUpdatedGoals = (result: AppData) => {
+      const latest = scopeCache.value[`${tenantId.value}:goals`]
+      return revisionAtRequest !== goalsRevision.value && latest ? { ...result, goals: latest.data.goals } : result
+    }
+    const inFlightKey = `${cacheKey}:${resourceRevisionAtRequest}`
+    const inFlight = process.client && !force ? appDataInFlight.get(inFlightKey) : null
     if (inFlight) {
+      const loadId = pending.value && activeLoadKey.value === inFlightKey ? activeLoadId.value : ++activeLoadId.value
+      activeLoadKey.value = inFlightKey
+      pending.value = true
+      error.value = null
       try {
-        const nextData = await inFlight
+        const nextData = preserveUpdatedGoals(await inFlight)
+        if (!requestIsCurrent() || loadId !== activeLoadId.value) return data.value
+        if (resourceRevisionAtRequest !== resourceRevision.value) return loadAppData()
         data.value = nextData
         goals.value = nextData.goals || []
         loaded.value = true
@@ -509,24 +536,32 @@ export const useAppData = () => {
         loadedScope.value = scopeKey
         return nextData
       } catch (err) {
+        if (!requestIsCurrent() || loadId !== activeLoadId.value) return data.value
+        if (resourceRevisionAtRequest !== resourceRevision.value) return loadAppData()
         error.value = err instanceof Error ? err.message : 'Não foi possível carregar os dados.'
         return data.value
+      } finally {
+        if (loadId === activeLoadId.value) pending.value = false
       }
     }
     appDataAbortController?.abort()
     const requestController = process.client ? new AbortController() : null
     appDataAbortController = requestController
     const sequence = ++appDataRequestSequence
+    const loadId = ++activeLoadId.value
+    activeLoadKey.value = inFlightKey
     pending.value = true
     error.value = null
     const request = $fetch<AppData>(apiUrl(`/api/app-data${scope !== null ? `?resources=${encodeURIComponent(scope.join(','))}` : ''}`), {
         headers: auth.authHeaders.value,
         signal: requestController?.signal
-      })
-    if (process.client) appDataInFlight.set(cacheKey, request)
+      }).then(preserveUpdatedGoals)
+    if (process.client) appDataInFlight.set(inFlightKey, request)
     try {
-      const nextData = await request
-      if (sequence !== appDataRequestSequence) return data.value
+      const nextData = preserveUpdatedGoals(await request)
+      if (sequence !== appDataRequestSequence || loadId !== activeLoadId.value) return data.value
+      if (!requestIsCurrent()) return data.value
+      if (resourceRevisionAtRequest !== resourceRevision.value) return loadAppData()
       data.value = nextData
       goals.value = data.value.goals || []
       loaded.value = true
@@ -535,11 +570,12 @@ export const useAppData = () => {
       loadedScope.value = scopeKey
       scopeCache.value = { ...scopeCache.value, [cacheKey]: { data: nextData, loadedAt: loadedAt.value } }
     } catch (err) {
-      if (requestController?.signal.aborted || sequence !== appDataRequestSequence) return data.value
+      if (requestController?.signal.aborted || sequence !== appDataRequestSequence || loadId !== activeLoadId.value || !requestIsCurrent()) return data.value
+      if (resourceRevisionAtRequest !== resourceRevision.value) return loadAppData()
       error.value = err instanceof Error ? err.message : 'Não foi possível carregar os dados.'
     } finally {
-      if (process.client && appDataInFlight.get(cacheKey) === request) appDataInFlight.delete(cacheKey)
-      if (sequence === appDataRequestSequence) pending.value = false
+      if (process.client && appDataInFlight.get(inFlightKey) === request) appDataInFlight.delete(inFlightKey)
+      if (sequence === appDataRequestSequence && loadId === activeLoadId.value) pending.value = false
       if (appDataAbortController === requestController) appDataAbortController = null
     }
   }
@@ -568,11 +604,37 @@ export const useAppData = () => {
   const loadReportSummary = (params: Record<string, string | number | undefined>) => mockEnabled
     ? Promise.resolve(mockReportSummary(cloneMock(mockAppData), params))
     : $fetch<ReportSummary>(apiUrl('/api/reports/summary'), { query: params, headers: resourceHeaders() })
+  const invalidateResource = (resource: keyof AppData) => {
+    if (!['clients', 'products', 'expenses', 'filaments'].includes(String(resource))) return
+    resourceRevision.value++
+    const prefix = `${tenantId.value}:`
+    const includesResource = (scope: string) => scope === 'all' || scope.split(',').includes(String(resource))
+    const nextCache = { ...scopeCache.value }
+    for (const key of Object.keys(nextCache)) {
+      if (key.startsWith(prefix) && includesResource(key.slice(prefix.length))) delete nextCache[key]
+    }
+    scopeCache.value = nextCache
+    if (loadedTenant.value === tenantId.value && includesResource(loadedScope.value)) loadedAt.value = 0
+  }
   const setResource = (resource: keyof AppData, list: any[]) => {
     ;(data.value[resource] as any[]) = list
+    invalidateResource(resource)
+    if (resource === 'goals') {
+      goalsRevision.value++
+      goals.value = list as Goal[]
+      if (mockEnabled) mockGoals.value = list as Goal[]
+      const goalCacheKey = `${tenantId.value}:goals`
+      const nextCache = { ...scopeCache.value }
+      for (const key of Object.keys(nextCache)) {
+        if (key.startsWith(`${tenantId.value}:`) && (key.endsWith(':all') || key.slice(key.indexOf(':') + 1).split(',').includes('goals'))) delete nextCache[key]
+      }
+      nextCache[goalCacheKey] = { data: { ...emptyData(), goals: list as Goal[] }, loadedAt: Date.now() }
+      scopeCache.value = nextCache
+    }
   }
 
   const createItem = async <T>(resource: keyof AppData, item: T) => {
+    const mutationTenant = tenantId.value
     if (mockEnabled) {
       const list = data.value[resource] as any[]
       const created = { ...(item as Record<string, unknown>), id: `${String(resource)}-mock-${Date.now()}` }
@@ -584,11 +646,12 @@ export const useAppData = () => {
       body: item,
       headers: resourceHeaders()
     })
-    setResource(resource, list)
+    if (tenantId.value === mutationTenant) setResource(resource, list)
     return list[0]
   }
 
   const createExpenseInstallments = async (expense: Expense, installmentCount: number) => {
+    const mutationTenant = tenantId.value
     if (mockEnabled) {
       const total = Number(expense.value || 0)
       const installmentValue = Number((total / installmentCount).toFixed(2))
@@ -599,7 +662,7 @@ export const useAppData = () => {
         value: installmentValue,
         status: index === 0 ? expense.status : 'Pendente'
       }))
-      data.value.expenses = [...created, ...data.value.expenses]
+      setResource('expenses', [...created, ...data.value.expenses])
       return data.value.expenses
     }
     const list = await $fetch<Expense[]>(apiUrl('/api/expenses/installments'), {
@@ -607,11 +670,12 @@ export const useAppData = () => {
       body: { ...expense, installmentCount },
       headers: resourceHeaders()
     })
-    setResource('expenses', list)
+    if (tenantId.value === mutationTenant) setResource('expenses', list)
     return list
   }
 
   const updateItem = async <T extends { id?: string; dbId?: string }>(resource: keyof AppData, item: T) => {
+    const mutationTenant = tenantId.value
     const id = item.dbId || item.id
     if (!id) throw new Error('Registro sem identificador para editar.')
     if (mockEnabled) {
@@ -624,11 +688,12 @@ export const useAppData = () => {
       body: item,
       headers: resourceHeaders()
     })
-    setResource(resource, list)
+    if (tenantId.value === mutationTenant) setResource(resource, list)
     return list
   }
 
   const deleteItem = async (resource: keyof AppData, id: string) => {
+    const mutationTenant = tenantId.value
     if (mockEnabled) {
       const list = data.value[resource] as any[]
       setResource(resource, Array.isArray(list) ? list.filter((candidate) => String(candidate.dbId || candidate.id) !== String(id)) : [])
@@ -638,7 +703,7 @@ export const useAppData = () => {
       method: 'DELETE',
       headers: resourceHeaders()
     })
-    setResource(resource, list)
+    if (tenantId.value === mutationTenant) setResource(resource, list)
     return list
   }
 
@@ -686,9 +751,11 @@ export const useAppData = () => {
   }
 
   const createProduct = async (product: Product) => {
+    const mutationTenant = tenantId.value
     if (mockEnabled) {
       const created = { ...product, id: `product-mock-${Date.now()}` }
       data.value.products = [created, ...data.value.products]
+      invalidateResource('products')
       return created
     }
     const created = await $fetch<Product>(apiUrl('/api/products'), {
@@ -696,11 +763,15 @@ export const useAppData = () => {
       body: product,
       headers: resourceHeaders()
     })
-    data.value.products = [created, ...data.value.products.filter((item) => item.sku !== created.sku)]
+    if (tenantId.value === mutationTenant) {
+      data.value.products = [created, ...data.value.products.filter((item) => item.sku !== created.sku)]
+      invalidateResource('products')
+    }
     return created
   }
 
   const uploadProductPrintFile = async (productId: string, file: File) => {
+    const mutationTenant = tenantId.value
     if (mockEnabled) {
       const product = data.value.products.find((item) => String(item.id) === String(productId)) || null
       return { file: { name: file.name, mock: true }, product }
@@ -716,14 +787,16 @@ export const useAppData = () => {
       }
     })
 
-    if (response.product) {
+    if (response.product && tenantId.value === mutationTenant) {
       data.value.products = data.value.products.map((item) => String(item.id) === String(productId) ? response.product as Product : item)
+      invalidateResource('products')
     }
 
     return response
   }
 
   const uploadProductImage = async (productId: string, file: File) => {
+    const mutationTenant = tenantId.value
     if (mockEnabled) {
       const product = data.value.products.find((item) => String(item.id) === String(productId)) || null
       return { product }
@@ -737,8 +810,9 @@ export const useAppData = () => {
       }
     })
 
-    if (response.product) {
+    if (response.product && tenantId.value === mutationTenant) {
       data.value.products = data.value.products.map((item) => String(item.id) === String(productId) ? response.product as Product : item)
+      invalidateResource('products')
     }
     return response
   }
@@ -828,7 +902,7 @@ export const useAppData = () => {
     const suffix = query.toString() ? `?${query.toString()}` : ''
     return $fetch<OrdersPage>(apiUrl(`/api/orders${suffix}`), { headers: resourceHeaders() })
   }
-  const loadClientOrders = (clientId: string) => loadOrdersPage({ clientId, salesChannel: 'direct', limit: 100, offset: 0 })
+  const loadClientOrders = (clientId: string, options: { limit?: number; offset?: number } = {}) => loadOrdersPage({ clientId, salesChannel: 'direct', limit: options.limit ?? 100, offset: options.offset ?? 0 })
 
   const loadOrdersSummary = async (params: { year?: number; months?: string } = {}) => mockEnabled ? getMockOrdersSummary(params) : $fetch<{
     orderCount: number; gross: number; net: number; profit: number; fees: number; shipping: number; ticket: number; cancelledCount: number; cancelledGross: number;
@@ -840,10 +914,11 @@ export const useAppData = () => {
 
   const generateRecurringExpenses = async () => {
     if (mockEnabled) return 0
+    const mutationTenant = tenantId.value
     const response = await $fetch<{ generated: number; expenses: Expense[] }>(apiUrl('/api/expenses/recurring/generate'), {
       method: 'POST', headers: resourceHeaders()
     })
-    data.value.expenses = response.expenses
+    if (tenantId.value === mutationTenant) setResource('expenses', response.expenses)
     return response.generated
   }
 
@@ -943,7 +1018,7 @@ export const useAppData = () => {
     headers: resourceHeaders()
   })
 
-  const listFinancialHistory = (options: { resource?: string; resourceId?: string; from?: string; to?: string; limit?: number; offset?: number } = {}) => mockEnabled ? Promise.resolve(getMockFinancialHistory(options)) : $fetch<FinancialHistoryPage>(apiUrl('/api/financial-history'), { query: options, headers: resourceHeaders() })
+  const listFinancialHistory = (options: { resource?: string; resourceId?: string; search?: string; from?: string; to?: string; limit?: number; offset?: number } = {}) => mockEnabled ? Promise.resolve(getMockFinancialHistory(options)) : $fetch<FinancialHistoryPage>(apiUrl('/api/financial-history'), { query: options, headers: resourceHeaders() })
 
   const exportFinancialReport = (filters: Record<string, string>) => mockEnabled ? Promise.resolve(new Blob(['mock report'], { type: 'text/plain' })) : $fetch<Blob>(apiUrl('/api/reports/financial-export'), {
     query: filters, responseType: 'blob', headers: resourceHeaders()

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const { products, printers, printJobs, filaments, deleteItem, refreshAppData, enqueuePrintJob, reorderPrintJob, movePrintJobPrinter, cancelQueuedPrintJob, approveMarketplacePrintJob, startManualPrintJob, completeQueuedPrintJob, retryPrintJob, approveProductionOutput } = useAppData()
+const { products, printers, printJobs, filaments, tenantId, pending: appDataPending, error: appDataError, deleteItem, refreshAppData, enqueuePrintJob, reorderPrintJob, movePrintJobPrinter, cancelQueuedPrintJob, approveMarketplacePrintJob, startManualPrintJob, completeQueuedPrintJob, retryPrintJob, approveProductionOutput } = useAppData()
 const metrics = useBusinessMetrics()
 const { notify } = useUi()
 const router = useRouter()
@@ -275,6 +275,16 @@ const assertAgentPrinterReady = (printer: any) => {
   }
   return agent
 }
+const refreshPrinterData = async (force = true) => {
+  const requestedTenant = tenantId.value
+  const requestedRoute = router.currentRoute.value.fullPath
+  await refreshAppData(force)
+  if (requestedTenant !== tenantId.value || requestedRoute !== router.currentRoute.value.fullPath || appDataPending.value) {
+    throw new Error('A atualização dos dados foi interrompida. Atualize a página para conferir o resultado do comando.')
+  }
+  if (appDataError.value) throw new Error(`Não foi possível atualizar os dados após o comando: ${appDataError.value}`)
+  return [...printJobs.value]
+}
 const loadPrinterStatus = async (printer: any, options: { silent?: boolean } = {}) => {
   if (!supportsAgentCapability(printer, 'status')) throw new Error('Esta impressora não oferece consulta remota de status.')
   const agent = assertAgentPrinterReady(printer)
@@ -297,7 +307,11 @@ const loadPrinterStatus = async (printer: any, options: { silent?: boolean } = {
       fetchedAt: new Date().toISOString()
     }
     if (!options.silent) notify('Status atualizado.')
-    await refreshAppData()
+    try {
+      await refreshPrinterData(!options.silent)
+    } catch (error) {
+      if (!options.silent) notify(error instanceof Error ? error.message : 'Não foi possível atualizar os dados da fila.', 'info')
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Não foi possível consultar o status.'
     printerStatuses[agentPrinterId] = {
@@ -336,8 +350,9 @@ const controlPrinter = async (printer: any, action: 'pause' | 'resume' | 'cancel
         nozzleTemperature: '-',
         lastConnectionError: null
       }
-      await refreshAppData()
+      await refreshPrinterData()
     } else {
+      await refreshPrinterData()
       await loadPrinterStatus(printer, { silent: true })
     }
   } catch (error) {
@@ -360,7 +375,7 @@ const revokeSelectedAgent = async () => {
     if (!response.ok) throw new Error(data?.error || 'Não foi possível revogar o Agent.')
     notify('Agent revogado. Pareie novamente para usar este computador.')
     await loadAgents()
-    await refreshAppData()
+    await refreshPrinterData()
   } catch (error) {
     notify(error instanceof Error ? error.message : 'Não foi possível revogar o Agent.', 'info')
   } finally {
@@ -493,7 +508,7 @@ const startPrintJob = async (job: any) => {
     const result = await waitForCommandResult(String(data.command.id))
     if (result?.success === false) throw new Error(result.error || 'O Agent não conseguiu iniciar a impressão.')
     notify('Impressão iniciada pelo Agent.')
-    await refreshAppData()
+    await refreshPrinterData()
     await loadPrinterStatus(printer, { silent: true })
   } catch (error) {
     notify(error instanceof Error ? error.message : 'Não foi possível iniciar a impressão.', 'info')
@@ -502,6 +517,8 @@ const startPrintJob = async (job: any) => {
   }
 }
 const prepareGcodeForJob = async (job: any, printer: any) => {
+  const requestedTenant = tenantId.value
+  const requestedRoute = router.currentRoute.value.fullPath
   const agent = assertAgentPrinterReady(printer)
   const response = await fetch(`${config.public.apiBase}/api/agents/${agent.id}/printer-slice`, {
     method: 'POST', headers: tokenHeaders(),
@@ -511,8 +528,9 @@ const prepareGcodeForJob = async (job: any, printer: any) => {
   if (!response.ok) throw new Error(data?.error || 'Não foi possível preparar o G-code.')
   const result = await waitForCommandResult(String(data.command.id))
   if (result?.success === false) throw new Error(result.error || 'O Agent não conseguiu preparar o G-code.')
-  await refreshAppData()
-  const preparedJob = (printJobs.value as any[]).find((item: any) => String(item.id || '') === String(job.id || ''))
+  if (requestedTenant !== tenantId.value || requestedRoute !== router.currentRoute.value.fullPath) throw new Error('A página mudou durante o preparo. Atualize a fila para conferir o G-code.')
+  const refreshedJobs = await refreshPrinterData()
+  const preparedJob = refreshedJobs.find((item: any) => String(item.id || '') === String(job.id || ''))
   if (!preparedJob?.slicingArtifactStorageKey) throw new Error('O Agent terminou sem disponibilizar o G-code para a impressão.')
   return preparedJob
 }
@@ -653,10 +671,10 @@ onBeforeUnmount(() => {
 
     <div class="metrics-grid metrics-grid--5">
       <MetricCard label="Impressoras Ativas" :value="formatNumber(metrics.activePrinters.value)" icon="printer" note="Dados do banco" color="green" :points="printerCountPoints" />
-      <MetricCard label="Em Impressão" :value="formatNumber(metrics.printingPrinters.value)" icon="play" note="Filas ativas" :points="printingPoints" />
+      <MetricCard label="Em Impressão" :value="formatNumber(metrics.printingPrinters.value)" icon="play" note="Status cadastrado" :points="printingPoints" />
       <MetricCard label="Em Manutenção" :value="formatNumber(metrics.maintenancePrinters.value)" icon="wrench" note="Dados do banco" color="orange" negative :points="maintenancePoints" />
       <MetricCard label="Horas Acumuladas" :value="`${formatNumber(metrics.printerHours.value)} h`" icon="clock" note="Horas registradas" color="purple" :points="printerHoursPoints" />
-      <MetricCard label="Custo do kWh" :value="formatCurrency(0.68)" icon="bolt" note="Config. do sistema" color="cyan" negative :points="[0.68]" />
+      <MetricCard label="Referência do kWh" :value="formatCurrency(0.68)" icon="bolt" note="Valor fixo para estimativa" color="cyan" negative :points="[0.68]" />
     </div>
 
     <section class="fleet-workspace">
@@ -671,9 +689,9 @@ onBeforeUnmount(() => {
       <div class="fleet-filterbar">
         <div class="fleet-filterbar__label"><UiIcon name="printer" :size="16" /><span><strong>Filtrar parque</strong><small>Refine a lista de equipamentos</small></span></div>
         <div class="fleet-filters">
-          <label><span>Status</span><select v-model="printerStatusFilter"><option v-for="option in printerStatusOptions" :key="option">{{ option }}</option></select></label>
-          <label><span>Fabricante</span><select v-model="printerMakerFilter"><option v-for="option in printerMakerOptions" :key="option">{{ option }}</option></select></label>
-          <label><span>Modelo</span><select v-model="printerModelFilter"><option v-for="option in printerModelOptions" :key="option">{{ option }}</option></select></label>
+          <label class="field"><span>Status</span><select v-model="printerStatusFilter"><option v-for="option in printerStatusOptions" :key="option">{{ option }}</option></select></label>
+          <label class="field"><span>Fabricante</span><select v-model="printerMakerFilter"><option v-for="option in printerMakerOptions" :key="option">{{ option }}</option></select></label>
+          <label class="field"><span>Modelo</span><select v-model="printerModelFilter"><option v-for="option in printerModelOptions" :key="option">{{ option }}</option></select></label>
           <button class="btn fleet-filters__clear" type="button" @click="clearPrinterFilters"><UiIcon name="close" />Limpar</button>
         </div>
       </div>
@@ -701,16 +719,16 @@ onBeforeUnmount(() => {
             </div>
             <div class="machine-card__state">
               <span class="badge" :class="activeJobForPrinter(p) ? 'badge--orange' : badgeClass(p.status)">{{ activeJobForPrinter(p) ? 'Ocupada' : displayStatus(p.status) }}</span>
-              <strong>{{ liveStatusForPrinter(p)?.progress ?? 0 }}%</strong>
+              <strong>{{ liveStatusForPrinter(p)?.progress == null ? '—' : `${liveStatusForPrinter(p).progress}%` }}</strong>
               <small>{{ queuedJobsForPrinter(p).length }} na fila</small>
             </div>
             <div class="machine-card__job">
               <div><span>{{ activeJobForPrinter(p)?.title || activeJobForPrinter(p)?.productName || 'Sem trabalho em andamento' }}</span><small>{{ p.agentPrinterId ? printerBusyLabel(p) : 'Operação manual' }}</small></div>
-              <div class="machine-card__progress"><i :style="{ width: `${Math.min(100, Math.max(0, Number(liveStatusForPrinter(p)?.progress || 0)))}%` }" /></div>
+              <div v-if="liveStatusForPrinter(p)?.progress != null" class="machine-card__progress"><i :style="{ width: `${Math.min(100, Math.max(0, Number(liveStatusForPrinter(p)?.progress || 0)))}%` }" /></div>
             </div>
             <div class="machine-card__telemetry">
-              <span><small>Bico</small><strong>{{ liveStatusForPrinter(p)?.nozzleTemperature ?? '—' }}°</strong></span>
-              <span><small>Mesa</small><strong>{{ liveStatusForPrinter(p)?.bedTemperature ?? '—' }}°</strong></span>
+              <span><small>Bico</small><strong>{{ liveStatusForPrinter(p)?.nozzleTemperature == null ? '—' : `${liveStatusForPrinter(p).nozzleTemperature}°` }}</strong></span>
+              <span><small>Mesa</small><strong>{{ liveStatusForPrinter(p)?.bedTemperature == null ? '—' : `${liveStatusForPrinter(p).bedTemperature}°` }}</strong></span>
               <span><small>Uso</small><strong>{{ p.hours || 0 }} h</strong></span>
               <span><small>Última manutenção</small><strong>{{ p.maintenance || 'Não informada' }}</strong></span>
             </div>
@@ -745,57 +763,68 @@ onBeforeUnmount(() => {
             </div>
 
             <section class="production-focus">
-              <div class="section-label"><span>Produção atual</span><small>{{ activePrintJob ? 'Em acompanhamento' : 'Máquina disponível' }}</small></div>
+              <div class="section-label"><span>Produção atual</span><small>{{ activePrintJob ? 'Em acompanhamento' : 'Sem trabalho registrado' }}</small></div>
               <div v-if="activePrintJob" class="current-job">
-                <div class="current-job__top"><div><small>Peça em produção</small><h3>{{ activePrintJob.title || activePrintJob.productName }}</h3></div><strong>{{ selectedLiveStatus?.progress ?? 0 }}%</strong></div>
-                <div class="current-job__track"><i :style="{ width: `${Math.min(100, Math.max(0, Number(selectedLiveStatus?.progress || 0)))}%` }" /></div>
+                <div class="current-job__top"><div><small>Peça em produção</small><h3>{{ activePrintJob.title || activePrintJob.productName }}</h3></div><strong>{{ selectedLiveStatus?.progress == null ? '—' : `${selectedLiveStatus.progress}%` }}</strong></div>
+                <div v-if="selectedLiveStatus?.progress != null" class="current-job__track"><i :style="{ width: `${Math.min(100, Math.max(0, Number(selectedLiveStatus?.progress || 0)))}%` }" /></div>
+                <p v-else class="current-job__unavailable">Progresso não informado pela impressora</p>
                 <div class="current-job__meta"><span><small>Quantidade</small><strong>{{ activePrintJob.quantity || 1 }}</strong></span><span><small>Estado</small><strong>{{ selectedLiveStatus?.state || printJobStatusLabel(activePrintJob.status) }}</strong></span><span><small>Arquivo</small><strong>{{ selectedLiveStatus?.file || productForJob(activePrintJob)?.printFileName || '—' }}</strong></span></div>
               </div>
-              <div v-else class="production-idle"><span><UiIcon name="play" :size="22" /></span><div><strong>Pronta para o próximo trabalho</strong><small>{{ queuedPrintJobs.length ? `${queuedPrintJobs.length} item(ns) aguardando na fila.` : 'A fila desta máquina está vazia.' }}</small></div></div>
+              <div v-else class="production-idle"><span><UiIcon name="play" :size="22" /></span><div><strong>Sem trabalho em andamento</strong><small>{{ queuedPrintJobs.length ? `${queuedPrintJobs.length} item(ns) aguardando na fila.` : 'Nenhum item aguardando nesta máquina.' }}</small></div></div>
+              <div v-if="selectedAgentPrinterId" class="machine-command-group">
+                <span class="machine-command-group__label">Comandos de impressão</span>
+                <div class="machine-controls">
+                  <button type="button" class="machine-action" :disabled="printerControlLoadingId !== ''" @click="controlPrinter(selected, 'pause')"><UiIcon name="clock" :size="16" />Pausar impressão</button>
+                  <button type="button" class="machine-action" :disabled="printerControlLoadingId !== ''" @click="controlPrinter(selected, 'resume')"><UiIcon name="play" :size="16" />Retomar impressão</button>
+                  <button type="button" class="machine-action machine-action--danger" :disabled="printerControlLoadingId !== ''" @click="controlPrinter(selected, 'cancel')"><UiIcon name="close" :size="16" />Cancelar impressão</button>
+                </div>
+              </div>
             </section>
 
             <section v-if="selectedAgentPrinterId" class="telemetry-panel">
-              <div class="section-label"><span>Telemetria ao vivo</span><button type="button" class="text-action" :disabled="printerStatusLoadingId === selectedAgentPrinterId" @click="loadPrinterStatus(selected)">{{ printerStatusLoadingId === selectedAgentPrinterId ? 'Atualizando...' : 'Atualizar leitura' }}</button></div>
+              <div class="section-label"><span>Telemetria</span><button type="button" class="machine-action machine-action--refresh" :disabled="printerStatusLoadingId === selectedAgentPrinterId" @click="loadPrinterStatus(selected)"><UiIcon name="refresh" :size="15" />{{ printerStatusLoadingId === selectedAgentPrinterId ? 'Atualizando...' : 'Atualizar leitura' }}</button></div>
+              <p class="telemetry-caption">{{ !selectedLiveStatus?.fetchedAt ? 'Horário do status indisponível' : isStatusFresh(selectedLiveStatus) ? `Último registro de status: ${formatDateTime(selectedLiveStatus.fetchedAt)}` : `Registro de status: ${formatDateTime(selectedLiveStatus.fetchedAt)} · dados podem estar desatualizados` }}</p>
               <div class="telemetry-grid">
-                <div><small>Bico</small><strong>{{ selectedLiveStatus?.nozzleTemperature ?? '—' }}<span>°C</span></strong></div>
-                <div><small>Mesa</small><strong>{{ selectedLiveStatus?.bedTemperature ?? '—' }}<span>°C</span></strong></div>
-                <div><small>Progresso</small><strong>{{ selectedLiveStatus?.progress ?? '—' }}<span>%</span></strong></div>
+                <div><small>Bico</small><strong>{{ selectedLiveStatus?.nozzleTemperature ?? '—' }}<span v-if="selectedLiveStatus?.nozzleTemperature != null">°C</span></strong></div>
+                <div><small>Mesa</small><strong>{{ selectedLiveStatus?.bedTemperature ?? '—' }}<span v-if="selectedLiveStatus?.bedTemperature != null">°C</span></strong></div>
+                <div><small>Progresso</small><strong>{{ selectedLiveStatus?.progress ?? '—' }}<span v-if="selectedLiveStatus?.progress != null">%</span></strong></div>
                 <div><small>Estado</small><strong class="telemetry-grid__state">{{ selectedLiveStatus?.state || 'Sem leitura' }}</strong></div>
               </div>
               <p v-if="selectedLiveStatus?.lastConnectionError" class="machine-error"><strong>Falha na leitura:</strong> {{ selectedLiveStatus.lastConnectionError }} {{ connectionGuidance }}</p>
-              <div class="machine-controls">
-                <button type="button" class="machine-action" :disabled="printerControlLoadingId !== ''" @click="controlPrinter(selected, 'pause')"><UiIcon name="clock" :size="15" />Pausar</button>
-                <button type="button" class="machine-action" :disabled="printerControlLoadingId !== ''" @click="controlPrinter(selected, 'resume')"><UiIcon name="refresh" :size="15" />Retomar</button>
-                <button type="button" class="machine-action machine-action--danger" :disabled="printerControlLoadingId !== ''" @click="controlPrinter(selected, 'cancel')"><UiIcon name="close" :size="15" />Cancelar</button>
-                <button type="button" class="machine-action machine-action--neutral" :disabled="printerControlLoadingId !== ''" @click="controlPrinter(selected, 'disconnect')"><UiIcon name="logout" :size="15" />Desconectar</button>
-                <button type="button" class="machine-action machine-action--danger" :disabled="printerControlLoadingId !== ''" @click="revokeSelectedAgent"><UiIcon name="shield" :size="15" />Revogar Agent</button>
-              </div>
+              <details class="machine-connection-actions">
+                <summary>Gerenciar conexão e Agent</summary>
+                <p>Desconecte a impressora ou revogue o acesso deste computador.</p>
+                <div class="machine-controls">
+                  <button type="button" class="machine-action machine-action--neutral" :disabled="printerControlLoadingId !== ''" @click="controlPrinter(selected, 'disconnect')"><UiIcon name="logout" :size="16" />Desconectar impressora</button>
+                  <button type="button" class="machine-action machine-action--danger" :disabled="printerControlLoadingId !== ''" @click="revokeSelectedAgent"><UiIcon name="shield" :size="16" />Revogar Agent</button>
+                </div>
+              </details>
             </section>
 
             <section class="queue-workbench">
               <div class="section-label"><span>Fila desta máquina</span><small>{{ selectedPrinterJobs.length }} item(ns)</small></div>
               <p v-if="monitoringPaused" class="queue-agent-notice"><UiIcon name="info" :size="15" /><span>O Agent está offline. O monitoramento será retomado quando ele reconectar; a impressão física não é reiniciada automaticamente para evitar duplicidade.</span></p>
               <div class="queue-composer">
-                <label><span>Produto</span><select v-model="queueProductId"><option value="">Selecionar produto</option><option v-for="product in products" :key="product.id || product.sku" :value="product.id">{{ product.name }}</option></select></label>
-                <label class="queue-composer__qty"><span>Qtd.</span><input v-model.number="queueQuantity" type="number" min="1"></label>
-                <button type="button" class="btn btn--primary" :disabled="!queueProductId || queueLoadingId !== ''" @click="addProductToQueue">Adicionar</button>
+                <label class="field"><span>Produto</span><select v-model="queueProductId"><option value="">Selecionar produto</option><option v-for="product in products" :key="product.id || product.sku" :value="product.id">{{ product.name }}</option></select></label>
+                <label class="field queue-composer__qty"><span>Qtd.</span><input v-model.number="queueQuantity" type="number" min="1"></label>
+                <button type="button" class="btn btn--primary" :disabled="!queueProductId || queueLoadingId !== ''" @click="addProductToQueue"><UiIcon name="plus" :size="16" />Adicionar à fila</button>
               </div>
               <div v-if="!selectedPrinterJobs.length" class="queue-empty"><strong>Fila livre</strong><small>Adicione um produto para preparar o próximo trabalho.</small></div>
               <article v-for="(job, index) in selectedPrinterJobs" :key="job.id" class="queue-item" :class="{ 'queue-item--dragging': draggedQueueJobId === String(job.id) }" :draggable="job.status === 'queued'" @dragstart="startQueueDrag(job, $event)" @dragend="draggedQueueJobId = ''" @dragover.prevent @drop.prevent="dropQueueJob(job)">
                 <div class="queue-item__order">{{ index + 1 }}</div>
                 <div class="queue-item__body">
                   <div class="queue-item__head"><div><strong>{{ job.title || job.productName }}</strong><small>{{ job.quantity }} unidade(s) <template v-if="job.status === 'queued'">· {{ queueEstimate(job) }}</template></small></div><span class="badge" :class="printJobBadgeClass(job.status)">{{ printJobStatusLabel(job.status) }}</span></div>
-                  <div class="queue-item__checks"><span class="badge" :class="productValidationBadgeClass(productForJob(job))">Receita: {{ productValidationLabel(productForJob(job)) }}</span><select :value="job.printerId" @change="changePrintJobPrinter(job, ($event.target as HTMLSelectElement).value)"><option v-for="printer in printers" :key="printer.id || printer.code" :value="printer.id">{{ printer.name }}</option></select></div>
-                  <p v-if="printReadinessError(job)" class="queue-item__error"><strong>Bloqueio:</strong> {{ printReadinessError(job) }}</p>
+                  <div class="queue-item__checks"><span class="badge" :class="productValidationBadgeClass(productForJob(job))">Receita: {{ productValidationLabel(productForJob(job)) }}</span><label class="field queue-item__printer"><span>Impressora</span><select :value="job.printerId" @change="changePrintJobPrinter(job, ($event.target as HTMLSelectElement).value)"><option v-for="printer in printers" :key="printer.id || printer.code" :value="printer.id">{{ printer.name }}</option></select></label></div>
+                  <p v-if="job.status === 'queued' && printReadinessError(job)" class="queue-item__error"><strong>Bloqueio:</strong> {{ printReadinessError(job) }}</p>
                   <details v-if="job.attempts?.length || job.retryOfJobId" class="queue-item__attempts"><summary>Histórico de tentativas{{ job.retryOfJobId ? ' · reimpressão' : '' }}</summary><ol v-if="job.attempts?.length"><li v-for="attempt in job.attempts" :key="attempt.attemptNo"><strong>Tentativa {{ attempt.attemptNo }}</strong><span>{{ attempt.status }}<template v-if="attempt.errorCode"> · {{ attempt.errorCode }}</template></span><time>{{ formatDateTime(attempt.completedAt || attempt.createdAt) }}</time></li></ol><p v-else>Esta é uma nova tentativa criada a partir de uma impressão anterior.</p></details>
                   <div class="queue-item__actions">
-                    <button v-if="job.status === 'queued'" type="button" class="text-action" :disabled="queueLoadingId !== ''" @click="movePrintJob(job, 'up')">Subir</button>
-                    <button v-if="job.status === 'queued'" type="button" class="text-action" :disabled="queueLoadingId !== ''" @click="movePrintJob(job, 'down')">Descer</button>
-                    <button v-if="job.status === 'awaiting_confirmation'" type="button" class="btn btn--primary" :disabled="queueLoadingId !== '' || Boolean(printReadinessError(job))" @click="approvePrintJob(job)">Confirmar pedido</button>
-                    <button v-if="job.status === 'queued'" type="button" class="btn btn--primary" :disabled="queueLoadingId !== '' || Boolean(printReadinessError(job))" @click="startPrintJob(job)">Iniciar</button>
-                    <button v-if="job.status === 'printing'" type="button" class="btn" :disabled="queueLoadingId !== ''" @click="completePrintJob(job)">Concluir</button>
+                    <button v-if="job.status === 'queued'" type="button" class="machine-action machine-action--neutral" :disabled="queueLoadingId !== ''" @click="movePrintJob(job, 'up')">↑ Subir</button>
+                    <button v-if="job.status === 'queued'" type="button" class="machine-action machine-action--neutral" :disabled="queueLoadingId !== ''" @click="movePrintJob(job, 'down')">↓ Descer</button>
+                    <button v-if="job.status === 'awaiting_confirmation'" type="button" class="btn btn--primary" :disabled="queueLoadingId !== ''" @click="approvePrintJob(job)">Confirmar pedido</button>
+                    <button v-if="job.status === 'queued'" type="button" class="btn btn--primary" :disabled="queueLoadingId !== '' || Boolean(printReadinessError(job))" @click="startPrintJob(job)"><UiIcon name="play" :size="15" />Iniciar impressão</button>
+                    <button v-if="job.status === 'printing'" type="button" class="btn" :disabled="queueLoadingId !== ''" @click="completePrintJob(job)">Registrar conclusão</button>
                     <button v-if="['failed', 'cancelled'].includes(job.status) || (job.status === 'completed' && Number(job.rejectedQuantity || 0) > 0)" type="button" class="btn" :disabled="queueLoadingId !== ''" @click="retryJob(job)">Tentar novamente</button>
-                    <button v-if="['awaiting_confirmation', 'queued', 'printing', 'paused', 'starting'].includes(job.status)" type="button" class="text-action text-action--danger" :disabled="queueLoadingId !== ''" @click="cancelPrintJob(job)">Remover</button>
+                    <button v-if="['awaiting_confirmation', 'queued', 'printing', 'paused', 'starting'].includes(job.status)" type="button" class="machine-action machine-action--danger" :disabled="queueLoadingId !== ''" @click="cancelPrintJob(job)">Remover da fila</button>
                   </div>
                 </div>
               </article>
@@ -805,7 +834,7 @@ onBeforeUnmount(() => {
               <div><small>Potência</small><strong>{{ selected.power || 0 }} W</strong></div>
               <div><small>Volume útil</small><strong>{{ selected.volume || 'Não informado' }}</strong></div>
               <div><small>Filamento padrão</small><strong>{{ selected.defaultFilament || 'Não informado' }}</strong></div>
-              <div><small>Custo mensal estimado</small><strong class="money-positive">{{ formatCurrency(energyCost) }}</strong></div>
+              <div><small>Custo estimado · 82 h a R$ 0,68/kWh</small><strong class="money-positive">{{ formatCurrency(energyCost) }}</strong></div>
               <div><small>Número de série</small><strong>{{ selected.serial || 'Não informado' }}</strong></div>
               <div><small>Horas acumuladas</small><strong>{{ selected.hours || 0 }} h</strong></div>
             </section>
@@ -865,7 +894,40 @@ onBeforeUnmount(() => {
 .queue-item { display:grid; grid-template-columns:28px minmax(0,1fr); gap:10px; border-top:1px solid #edf0f4; padding:12px 0; }.queue-item__order { display:grid; width:28px; height:28px; place-items:center; border-radius:8px; color:#52627a; background:#eef2f7; font-size:10px; font-weight:850; }.queue-item__body { min-width:0; }.queue-item__head,.queue-item__checks,.queue-item__actions { display:flex; align-items:center; justify-content:space-between; gap:8px; }.queue-item__head strong,.queue-item__head small { display:block; }.queue-item__head strong { font-size:11px; }.queue-item__head small { margin-top:3px; color:var(--muted); font-size:9px; }.queue-item__checks { justify-content:flex-start; margin-top:8px; }.queue-item__checks select { max-width:170px; height:28px; font-size:9px; }.queue-item__error { color:var(--red); margin:8px 0 0; font-size:9px; line-height:1.45; }.queue-item__actions { justify-content:flex-end; margin-top:9px; }
 .queue-agent-notice { display:flex; align-items:flex-start; gap:7px; margin:0 0 12px; border:1px solid #f2d09a; border-radius:9px; color:#855100; background:#fffaf0; padding:9px 10px; font-size:9px; line-height:1.45; }.queue-agent-notice .ui-icon { flex:0 0 auto; margin-top:1px; }.queue-item[draggable="true"] { cursor:grab; }.queue-item--dragging { opacity:.52; }.queue-item__attempts { margin-top:9px; border-left:2px solid #dfe8f6; padding-left:9px; color:#52627a; font-size:9px; }.queue-item__attempts summary { color:var(--blue); cursor:pointer; font-weight:800; }.queue-item__attempts ol { display:grid; gap:4px; margin:7px 0 0; padding:0; list-style:none; }.queue-item__attempts li { display:grid; grid-template-columns:auto 1fr auto; gap:6px; }.queue-item__attempts time { color:var(--muted); white-space:nowrap; }.queue-item__attempts p { margin:6px 0 0; }
 .machine-specs { display:grid; grid-template-columns:repeat(3,1fr); gap:1px; background:var(--line); }.machine-specs > div { min-width:0; padding:13px 16px; background:#fafbfd; }.machine-specs small,.machine-specs strong { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.machine-specs small { color:var(--muted); font-size:8px; text-transform:uppercase; }.machine-specs strong { margin-top:5px; font-size:10px; }.machine-console__empty { display:grid; min-height:620px; place-items:center; align-content:center; text-align:center; }
+/* Console operacional: prioriza leitura e distingue comandos de impressão da conexão. */
+.section-label { flex-wrap:wrap; }
+.section-label > span { font-size:13px; letter-spacing:0; text-transform:none; }
+.section-label > small,.telemetry-caption { color:var(--muted); font-size:12px; }
+.current-job { background:var(--machine-navy); box-shadow:none; }
+.current-job__top > div { min-width:0; }
+.current-job__top h3 { overflow-wrap:anywhere; }
+.current-job__top small,.current-job__meta small { color:#c5d1e1; font-size:11px; }
+.current-job__meta span { min-width:0; }
+.current-job__meta strong { overflow:visible; font-size:12px; line-height:1.4; overflow-wrap:anywhere; white-space:normal; }
+.current-job__unavailable { margin:12px 0; color:#c5d1e1; font-size:12px; }
+.production-idle strong { font-size:13px; }.production-idle small { font-size:12px; line-height:1.4; }
+.machine-command-group { margin-top:16px; }.machine-command-group__label { color:var(--muted); font-size:12px; font-weight:700; }
+.machine-controls { margin-top:8px; }
+.machine-action { min-height:38px; padding:8px 12px; font-size:12px; }
+.machine-action--refresh { min-height:34px; color:var(--blue); }
+.telemetry-caption { margin:-3px 0 12px; line-height:1.4; }
+.telemetry-grid small { font-size:11px; text-transform:none; }.telemetry-grid strong span { font-size:12px; }
+.telemetry-grid__state { overflow:visible; font-size:13px !important; line-height:1.35; overflow-wrap:anywhere; white-space:normal; }
+.machine-connection-actions { margin-top:16px; border-top:1px solid var(--line); padding-top:12px; }
+.machine-connection-actions summary { color:var(--blue); font-size:12px; font-weight:700; cursor:pointer; }
+.machine-connection-actions summary:focus-visible,.queue-item__actions button:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+.machine-connection-actions p { margin:8px 0; color:var(--muted); font-size:12px; line-height:1.5; }
+.queue-composer label span,.queue-item__printer span { font-size:12px; }
+.queue-item { gap:12px; padding:16px 0; }.queue-item__head,.queue-item__checks,.queue-item__actions { flex-wrap:wrap; }
+.queue-item__head > div { min-width:0; }.queue-item__head strong { font-size:13px; overflow-wrap:anywhere; }.queue-item__head small,.queue-item__error,.queue-agent-notice,.queue-item__attempts { font-size:12px; }
+.queue-item__checks { align-items:end; gap:10px; }.queue-item__printer { min-width:0; }.queue-item__checks select { max-width:100%; width:190px; height:38px; font-size:12px; }
+.queue-item__actions { justify-content:flex-start; gap:8px; margin-top:12px; }.queue-item__actions .btn { min-height:38px; }
+.queue-empty strong { font-size:13px; }.queue-empty small { font-size:12px; }
+.machine-error,.machine-diagnostic { font-size:12px; line-height:1.5; overflow-wrap:anywhere; }
+.machine-specs small { overflow:visible; line-height:1.4; white-space:normal; }
+.printer-page :deep(.metric-card .mini-line) { display:none; }
 @media (max-width:1180px) { .fleet-filterbar { align-items:flex-start; flex-direction:column; }.fleet-filters { width:100%; flex-wrap:wrap; }.fleet-filters label { flex:1; }.fleet-filters select { width:100%; }.fleet-grid { grid-template-columns:340px minmax(0,1fr); }.machine-card__telemetry { grid-template-columns:1fr 1fr; }.telemetry-grid { grid-template-columns:1fr 1fr; } }
 @media (max-width:900px) { .fleet-grid { grid-template-columns:1fr; }.machine-roster { border-right:0; border-bottom:1px solid var(--line); }.machine-console__empty { min-height:260px; }.quality-job { grid-template-columns:1fr 90px 60px; }.quality-job .btn { grid-column:1/-1; }.machine-card__actions { opacity:1; } }
 @media (max-width:640px) { .fleet-toolbar { padding:15px; }.fleet-toolbar__count { min-width:auto; }.fleet-filterbar { padding:11px 15px; }.fleet-filterbar__label { display:none; }.fleet-filters { display:grid; grid-template-columns:1fr 1fr; }.fleet-filters label:last-of-type { grid-column:1/-1; }.fleet-filters__clear { width:100%; }.machine-roster { padding:9px; }.machine-card__telemetry { grid-template-columns:1fr 1fr; }.machine-console__head { align-items:flex-start; }.machine-console__head > .btn { padding-inline:9px; }.production-focus,.telemetry-panel,.queue-workbench { padding:15px; }.queue-composer { grid-template-columns:1fr 68px; }.queue-composer .btn { grid-column:1/-1; }.telemetry-grid,.machine-specs { grid-template-columns:1fr 1fr; }.current-job__meta { grid-template-columns:1fr 1fr; }.current-job__meta span:last-child { grid-column:1/-1; }.quality-job { grid-template-columns:1fr 1fr; }.quality-job > div:first-child,.quality-job .btn { grid-column:1/-1; } }
+@media (max-width:640px) { .queue-item__printer { flex:1 1 100%; }.queue-item__checks select { width:100%; }.machine-controls > .machine-action { flex:1 1 auto; }.queue-item__attempts li { grid-template-columns:1fr; }.queue-item__attempts time { white-space:normal; } }
 </style>

@@ -6,6 +6,8 @@ const summary = ref<DashboardSummary>(emptyDashboardSummary())
 const pending = ref(true)
 const loadError = ref('')
 const hasSummary = ref(false)
+const refreshing = ref(false)
+const lastUpdated = ref<Date | null>(null)
 const today = new Date()
 const selectedPeriod = ref({ year: today.getFullYear(), months: [today.getMonth() + 1] })
 const periodForm = reactive({ year: selectedPeriod.value.year, months: [...selectedPeriod.value.months] })
@@ -22,13 +24,9 @@ const revenueLabels = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', '
 const totals = computed(() => summary.value.totals)
 const monthlyRevenue = computed(() => summary.value.monthlyRevenue.map(value => value / 1000))
 const monthlyExpenses = computed(() => summary.value.monthlyExpenses.map(value => value / 1000))
-const monthlyOrders = computed(() => summary.value.monthlyOrders)
 const productPerformance = computed(() => summary.value.productPerformance)
 const expenseSegments = computed(() => summary.value.expenseSegments)
-const alerts = computed(() => [
-  ...summary.value.lowStockItems.map(f => ({ icon: 'box', title: `${f.name} próximo do fim`, text: `Restam ${formatNumber(f.remaining)} g em estoque`, badge: 'Estoque baixo', cls: 'badge--orange' })),
-  ...summary.value.goals.filter(g => g.target > 0).map(g => ({ icon: 'target', title: g.name, text: `${percent(Math.min(g.current / g.target * 100, 100))} da meta`, badge: g.status, cls: 'badge--green' }))
-])
+const alerts = computed(() => summary.value.goals.filter(g => g.target > 0).map(g => ({ icon: 'target', title: g.name, text: `${percent(Math.min(g.current / g.target * 100, 100))} da meta`, badge: g.status, cls: 'badge--green' })))
 const operationalPrinters = computed(() => summary.value.queuePrinters)
 const orderStageSummary = computed(() => {
   const counts = summary.value.orderStages
@@ -43,8 +41,8 @@ const lowStockItems = computed(() => [...summary.value.lowStockItems].sort((a, b
 const operationalAlerts = computed(() => [
   ...summary.value.offlinePrinters.map(printer => ({ icon: 'printer', title: `${printer.name} offline`, text: 'Confira a conexão antes de iniciar a produção.', badge: 'Offline', cls: 'badge--red', to: '/impressoras' })),
   ...summary.value.maintenancePrinters.map(printer => ({ icon: 'wrench', title: `${printer.name} em manutenção`, text: 'Verifique a disponibilidade antes de iniciar a fila.', badge: 'Atenção', cls: 'badge--orange', to: '/impressoras' })),
-  ...summary.value.overdueOrders.map(order => ({ icon: 'clock', title: `Pedido ${order.id} precisa de atenção`, text: 'Pedido aberto há mais de 7 dias.', badge: 'Atrasado', cls: 'badge--red', to: '/vendas?status=Acompanhar%20pedido' })),
-  ...summary.value.pendingOrders.map(order => ({ icon: 'bag', title: `Pedido ${order.id} sem fila`, text: 'Vincule uma impressora para iniciar a produção.', badge: 'Ação', cls: 'badge--orange', to: '/vendas?status=Acompanhar%20pedido' })),
+  ...summary.value.overdueOrders.map(order => ({ icon: 'clock', title: `Pedido ${order.id} aberto há mais de 7 dias`, text: 'Confira o prazo e pesquise o pedido em Vendas.', badge: 'Conferir', cls: 'badge--orange', to: '/vendas' })),
+  ...summary.value.pendingOrders.map(order => ({ icon: 'bag', title: `Pedido ${order.id} sem registro de impressão`, text: 'Confira o pedido em Vendas; ajuste o período se necessário.', badge: 'Conferir', cls: 'badge--orange', to: '/vendas' })),
   ...summary.value.integrationErrors.map(integration => ({ icon: 'alert', title: `${integration.name} com falha`, text: 'Revise a conexão e tente sincronizar novamente.', badge: 'Integração', cls: 'badge--red', to: '/marketplaces' }))
 ])
 const onboardingSteps = computed(() => [
@@ -66,11 +64,19 @@ const chooseManualOperation = async () => {
   } finally { savingOnboardingMode.value = false }
 }
 const percent = (value: number) => `${value.toFixed(1).replace('.', ',')}%`
+const printerCondition = (printer: DashboardSummary['queuePrinters'][number]) => {
+  const status = `${printer.status || ''} ${printer.agentStatus || ''}`
+  if (/manuten[cç]/i.test(status)) return 'Em manutenção'
+  if (/offline|desconect/i.test(status)) return 'Offline'
+  return printer.activeJob ? 'Trabalho ativo registrado' : 'Sem trabalho ativo registrado'
+}
 
-const loadSummary = async () => {
+const loadSummary = async (background = false) => {
+  if (background && (pending.value || refreshing.value)) return
   const requestId = ++summaryRequest
   const period = { year: selectedPeriod.value.year, months: [...selectedPeriod.value.months] }
-  pending.value = true
+  if (background) refreshing.value = true
+  else { pending.value = true; refreshing.value = false }
   loadError.value = ''
   try {
     const next = await loadDashboardSummary(period)
@@ -78,10 +84,11 @@ const loadSummary = async () => {
     if (next.period?.year !== period.year || next.period?.month !== period.months[0] || !Array.isArray(next.period?.months) || next.period.months.length !== period.months.length || next.period.months.some((month, index) => month !== period.months[index])) throw new Error('O período recebido não corresponde à consulta. Tente novamente.')
     summary.value = next
     hasSummary.value = true
+    lastUpdated.value = new Date()
   } catch (error: any) {
     if (requestId === summaryRequest) loadError.value = error?.data?.error || error?.message || 'Não foi possível carregar o Dashboard.'
   } finally {
-    if (requestId === summaryRequest) pending.value = false
+    if (requestId === summaryRequest) { pending.value = false; refreshing.value = false }
   }
 }
 const applyPeriod = () => {
@@ -100,15 +107,22 @@ const closePeriodPicker = () => {
   periodDialog.value?.close()
   restorePeriodFocus()
 }
-onMounted(() => void loadSummary())
-onBeforeUnmount(() => { summaryRequest += 1 })
+let refreshTimer: ReturnType<typeof setInterval> | undefined
+const refreshWhenVisible = () => { if (document.visibilityState === 'visible') void loadSummary(true) }
+onMounted(() => {
+  void loadSummary()
+  refreshTimer = setInterval(refreshWhenVisible, 60_000)
+  document.addEventListener('visibilitychange', refreshWhenVisible)
+})
+onBeforeUnmount(() => { summaryRequest += 1; if (refreshTimer) clearInterval(refreshTimer); document.removeEventListener('visibilitychange', refreshWhenVisible) })
 </script>
 
 <template>
   <div class="dashboard-page">
     <PageHeader title="Dashboard" subtitle="Vendas, custos e produção da sua empresa." />
     <div v-if="pending" class="page-loading-hint" role="status">Carregando {{ periodLabel }}...</div>
-    <div v-else-if="loadError" class="dashboard-error" role="alert"><p>{{ loadError }}</p><button class="btn" type="button" @click="loadSummary">Tentar novamente</button></div>
+    <div v-else-if="loadError" class="dashboard-error" role="alert"><p>{{ loadError }} <template v-if="hasSummary">Os dados exibidos são da última consulta concluída.</template></p><button class="btn" type="button" @click="loadSummary()">Tentar novamente</button></div>
+    <p v-if="lastUpdated" class="dashboard-refresh-note" role="status">{{ refreshing ? 'Atualizando dados…' : `Dados consultados às ${lastUpdated.toLocaleTimeString('pt-BR')}` }}. A situação física das impressoras deve ser conferida na tela de impressoras.</p>
 
     <section v-if="hasSummary && !onboardingDone" class="onboarding" aria-labelledby="onboarding-title">
       <div class="onboarding__head"><div><span class="onboarding__eyebrow">PRIMEIROS PASSOS</span><h2 id="onboarding-title">Prepare seu espaço de trabalho</h2><p>Conclua estas etapas para começar com dados e produção organizados.</p></div><strong>{{ onboardingCompleted }}/{{ onboardingSteps.length }}</strong></div>
@@ -140,34 +154,35 @@ onBeforeUnmount(() => { summaryRequest += 1 })
 
     <div v-if="showFinancials" class="metrics-grid metrics-grid--5">
       <MetricCard label="Faturamento do período" :value="formatCurrency(totals.revenue)" icon="trend" :note="periodLabel" color="blue" :points="monthlyRevenue" />
-      <MetricCard label="Despesas do período" :value="formatCurrency(totals.expenseTotal)" icon="receipt" :note="periodLabel" color="red" negative :points="monthlyExpenses" />
-      <MetricCard label="Lucro Líquido" :value="formatCurrency(totals.profit)" icon="money" :note="periodLabel" :change="`Margem ${percent(totals.margin)}`" color="green" :points="monthlyRevenue.map((x, i) => x - monthlyExpenses[i])" />
-      <MetricCard label="Pedidos do período" :value="formatNumber(totals.orderCount)" icon="bag" :note="periodLabel" color="purple" :points="monthlyOrders" />
-      <MetricCard label="Ticket Médio" :value="formatCurrency(totals.ticket)" icon="tag" :note="periodLabel" color="orange" :points="monthlyRevenue.map((value, index) => monthlyOrders[index] ? value / monthlyOrders[index] : 0)" />
+      <MetricCard label="Custos e despesas do período" :value="formatCurrency(totals.expenseTotal)" icon="receipt" :note="`${periodLabel} · inclui custos atuais estimados`" color="red" negative :show-sparkline="false" />
+      <MetricCard label="Lucro das vendas" :value="formatCurrency(totals.profit)" icon="money" :note="`${periodLabel} · sem despesas manuais`" :change="`Margem ${percent(totals.margin)}`" color="green" :show-sparkline="false" />
+      <MetricCard label="Pedidos do período" :value="formatNumber(totals.orderCount)" icon="bag" :note="periodLabel" color="purple" :show-sparkline="false" />
+      <MetricCard label="Ticket Médio" :value="formatCurrency(totals.ticket)" icon="tag" :note="periodLabel" color="orange" :show-sparkline="false" />
     </div>
 
     <div v-if="hasSummary" class="operational-board">
-      <PanelCard title="Operação agora" subtitle="Situação atual da empresa, independente dos meses selecionados.">
+      <PanelCard title="Resumo operacional" subtitle="Registros da empresa na última consulta, independentemente dos meses selecionados.">
         <div class="operational-summary">
-          <NuxtLink class="operational-summary__item" to="/vendas?status=Acompanhar%20pedido"><span class="operational-summary__icon operational-summary__icon--blue"><UiIcon name="bag" :size="18" /></span><div><strong>{{ summary.jobCounts.active + summary.jobCounts.queued }}</strong><small>Itens na produção</small></div></NuxtLink>
+          <NuxtLink class="operational-summary__item" to="/impressoras"><span class="operational-summary__icon operational-summary__icon--blue"><UiIcon name="bag" :size="18" /></span><div><strong>{{ summary.jobCounts.active + summary.jobCounts.queued }}</strong><small>Trabalhos ativos ou na fila</small></div></NuxtLink>
           <NuxtLink class="operational-summary__item" to="/impressoras"><span class="operational-summary__icon operational-summary__icon--green"><UiIcon name="printer" :size="18" /></span><div><strong>{{ summary.jobCounts.occupiedPrinters }}/{{ summary.printerCount }}</strong><small>Impressoras ocupadas</small></div></NuxtLink>
-          <NuxtLink class="operational-summary__item" to="/estoque?secao=filamentos"><span class="operational-summary__icon operational-summary__icon--orange"><UiIcon name="spool" :size="18" /></span><div><strong>{{ lowStockItems.length }}</strong><small>Alertas de estoque</small></div></NuxtLink>
-          <NuxtLink class="operational-summary__item" to="/notificacoes"><span class="operational-summary__icon operational-summary__icon--red"><UiIcon name="bell" :size="18" /></span><div><strong>{{ unreadCount }}</strong><small>Alertas operacionais</small></div></NuxtLink>
+          <NuxtLink class="operational-summary__item" to="/estoque?secao=filamentos"><span class="operational-summary__icon operational-summary__icon--orange"><UiIcon name="spool" :size="18" /></span><div><strong>{{ summary.lowStockItems.length }}</strong><small>Filamentos no mínimo</small></div></NuxtLink>
+          <NuxtLink class="operational-summary__item" to="/notificacoes"><span class="operational-summary__icon operational-summary__icon--red"><UiIcon name="bell" :size="18" /></span><div><strong>{{ unreadCount }}</strong><small>Não lidas entre as 25 recentes</small></div></NuxtLink>
         </div>
-        <div class="stage-list">
+        <div class="stage-list" aria-label="Etapas de pedidos de todo o histórico">
+          <small>Etapas dos pedidos · todo o histórico</small>
           <div v-for="stage in orderStageSummary" :key="stage.label" class="stage-row"><span class="stage-row__dot" :style="{ background: stage.color }"/><span>{{ stage.label }}</span><strong>{{ stage.count }}</strong></div>
         </div>
       </PanelCard>
-      <PanelCard title="Fila por impressora" subtitle="Itens ativos e aguardando em cada equipamento.">
+      <PanelCard title="Fila por impressora" subtitle="Até cinco equipamentos · dados da última consulta.">
         <div v-if="!operationalPrinters.length" class="empty-state empty-state--compact"><div><div class="empty-state__icon"><UiIcon name="printer" /></div><h3>Nenhuma impressora cadastrada</h3><NuxtLink class="btn btn--primary" to="/impressoras/nova">Cadastrar impressora</NuxtLink></div></div>
         <div v-else class="printer-queue-list">
           <NuxtLink v-for="printer in operationalPrinters.slice(0, 5)" :key="printer.id || printer.code" class="printer-queue-row" to="/impressoras">
-            <span class="printer-queue-row__icon"><UiIcon name="printer" :size="17" /></span><div class="printer-queue-row__body"><div><strong>{{ printer.name }}</strong><small>{{ printer.activeJob?.title || printer.activeJob?.productName || 'Livre' }}</small></div><span class="badge" :class="printer.activeJob ? 'badge--orange' : 'badge--green'">{{ printer.activeJob ? `${printer.progress}%` : `${printer.queued} na fila` }}</span><div v-if="printer.activeJob" class="progress"><span :style="{ width: `${Math.min(100, Math.max(0, printer.progress))}%` }"/></div></div>
+            <span class="printer-queue-row__icon"><UiIcon name="printer" :size="17" /></span><div class="printer-queue-row__body"><div><strong>{{ printer.name }}</strong><small>{{ printerCondition(printer) }}</small><small v-if="printer.activeJob">{{ printer.activeJob.title || printer.activeJob.productName || 'Trabalho ativo' }} · {{ printer.progress == null ? 'progresso indisponível' : `${printer.progress}%` }}</small><small>{{ printer.queued }} aguardando</small></div><div v-if="printer.activeJob && printer.progress != null" class="progress"><span :style="{ width: `${Math.min(100, Math.max(0, printer.progress))}%` }"/></div></div>
           </NuxtLink>
         </div>
       </PanelCard>
-      <PanelCard title="Ações pendentes" subtitle="Alertas operacionais que podem bloquear a produção.">
-        <div v-if="!operationalAlerts.length && !lowStockItems.length" class="empty-state empty-state--compact"><div><div class="empty-state__icon"><UiIcon name="check" /></div><h3>Operação em dia</h3><p>Nenhuma ação crítica identificada.</p></div></div>
+      <PanelCard title="Pontos para conferir" subtitle="Até três pedidos por tipo e cinco filamentos; confira cada situação.">
+        <div v-if="!operationalAlerts.length && !lowStockItems.length" class="empty-state empty-state--compact"><div><div class="empty-state__icon"><UiIcon name="check" /></div><h3>Nenhum ponto identificado</h3><p>Resultado limitado às verificações deste painel.</p></div></div>
         <div v-else class="alerts-list">
           <NuxtLink v-for="alert in operationalAlerts" :key="alert.title" class="alert-row" :to="alert.to"><span class="alert-row__icon"><UiIcon :name="alert.icon" :size="17" /></span><div><strong>{{ alert.title }}</strong><small>{{ alert.text }}</small></div><span class="badge" :class="alert.cls">{{ alert.badge }}</span></NuxtLink>
           <NuxtLink v-for="filament in lowStockItems" :key="filament.id || filament.name" class="alert-row" to="/estoque?secao=filamentos"><span class="alert-row__icon"><UiIcon name="spool" :size="17" /></span><div><strong>{{ filament.name }} próximo do fim</strong><small>Restam {{ formatNumber(filament.remaining) }} g · mínimo {{ formatNumber(filament.minStock) }} g</small></div><span class="badge badge--orange">Repor</span></NuxtLink>
@@ -177,7 +192,7 @@ onBeforeUnmount(() => { summaryRequest += 1 })
 
     <div v-if="showFinancials" class="dashboard-grid">
       <PanelCard title="Faturamento Mensal" :subtitle="`Janeiro a dezembro de ${selectedPeriod.year} · valores em milhares`"><LineChart :values="monthlyRevenue" :labels="revenueLabels" /></PanelCard>
-      <PanelCard title="Receita x Despesas" :subtitle="`Janeiro a dezembro de ${selectedPeriod.year} · valores em milhares`"><LineChart :values="monthlyRevenue" :second="monthlyExpenses" :labels="revenueLabels" /></PanelCard>
+      <PanelCard title="Receita x Despesas manuais" :subtitle="`Janeiro a dezembro de ${selectedPeriod.year} · valores em milhares`"><LineChart :values="monthlyRevenue" :second="monthlyExpenses" :labels="revenueLabels" /></PanelCard>
       <PanelCard title="Despesas por Categoria" :subtitle="periodLabel"><DonutChart :segments="expenseSegments" :total="formatCurrency(totals.manualExpenses)" /></PanelCard>
     </div>
 
@@ -185,10 +200,10 @@ onBeforeUnmount(() => { summaryRequest += 1 })
       <PanelCard v-if="showFinancials" title="Produtos mais Lucrativos" :subtitle="`${periodLabel} · margem atual do cadastro`">
         <div class="table-scroll"><table class="data-table"><thead><tr><th>Produto</th><th>Vendas</th><th>Lucro</th><th>Margem</th></tr></thead><tbody><tr v-if="!productPerformance.length"><td colspan="4"><div class="empty-state"><div><div class="empty-state__icon"><UiIcon name="box"/></div><h3>Nenhum produto no período</h3><p>Selecione outros meses para consultar o desempenho.</p></div></div></td></tr><tr v-for="p in productPerformance" :key="p.id || p.sku"><td><div class="table-product"><ProductThumb :type="p.thumb" :size="28"/><strong>{{ p.name }}</strong></div></td><td>{{ p.sales }}</td><td class="money-positive">{{ formatCurrency(p.orderProfit) }}</td><td><span class="badge badge--green">{{ percent(p.margin || 0) }}</span></td></tr></tbody></table></div>
       </PanelCard>
-      <PanelCard title="Alertas e Recomendações" subtitle="Estoque e metas atuais da empresa.">
-        <template #actions><NuxtLink class="btn btn--ghost" to="/notificacoes">Ver todos</NuxtLink></template>
+      <PanelCard title="Metas" subtitle="Acompanhamento das metas cadastradas.">
+        <template #actions><NuxtLink class="btn btn--ghost" to="/metas">Ver metas</NuxtLink></template>
         <div class="alerts-list">
-          <div v-if="!alerts.length" class="empty-state"><div><div class="empty-state__icon"><UiIcon name="bell"/></div><h3>Nenhum alerta no momento</h3><p>Os alertas aparecem conforme seus dados forem cadastrados.</p></div></div>
+          <div v-if="!alerts.length" class="empty-state"><div><div class="empty-state__icon"><UiIcon name="target"/></div><h3>Nenhuma meta com objetivo definido</h3><p>Cadastre uma meta para acompanhar seu progresso.</p></div></div>
           <div v-for="alert in alerts" :key="alert.title" class="alert-row"><span class="alert-row__icon"><UiIcon :name="alert.icon" :size="17"/></span><div><strong>{{ alert.title }}</strong><small>{{ alert.text }}</small></div><span class="badge" :class="alert.cls">{{ alert.badge }}</span><UiIcon name="chevron" :size="15"/></div>
         </div>
       </PanelCard>
@@ -197,6 +212,7 @@ onBeforeUnmount(() => { summaryRequest += 1 })
 </template>
 
 <style scoped>
+.dashboard-refresh-note { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
 .dashboard-period-action { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-bottom: 12px; }.dashboard-period-action__summary { max-width: 520px; min-width: 0; color: var(--muted); font-size: 12px; line-height: 1.5; text-align: right; overflow-wrap: anywhere; }.dashboard-period-action .btn { flex: 0 0 auto; min-height: 44px; }
 .dashboard-period-dialog { width: min(480px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); margin: auto; padding: 24px; overflow: auto; border: 1px solid var(--line); border-radius: 14px; color: var(--text); background: var(--surface); box-shadow: 0 16px 48px rgba(0,0,0,.18); }.dashboard-period-dialog::backdrop { background: rgba(15,23,42,.45); }.dashboard-period-dialog h2 { margin: 0; font-size: 20px; }.dashboard-period-dialog p { color: var(--muted); font-size: 12px; line-height: 1.6; }
 .dashboard-period-dialog__year { display: grid; gap: 6px; width: 120px; margin: 20px 0; font-size: 12px; font-weight: 600; }.dashboard-period-dialog__year input { width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; color: inherit; background: var(--surface); font: inherit; }
@@ -225,6 +241,7 @@ onBeforeUnmount(() => { summaryRequest += 1 })
 .stage-row strong { font-size: 12px; font-variant-numeric: tabular-nums; }
 .printer-queue-row strong { font-size: 12px; }
 .printer-queue-row small { font-size: 11px; }
+.printer-queue-row__body > div:first-child { flex-direction: column; gap: 0; }
 .alert-row strong { font-size: 12px; }
 .alert-row small { font-size: 11px; line-height: 1.5; }
 @media (max-width: 700px) { .operational-board { grid-template-columns: 1fr; }.operational-board > :last-child { grid-column: auto; }.operational-summary { grid-template-columns: 1fr; } }

@@ -10,7 +10,8 @@ withDefaults(defineProps<{
   selected?: boolean
   interactive?: boolean
   points?: number[]
-}>(), { color: 'blue', change: '', note: '', negative: false, selected: false, interactive: false, points: () => [5, 10, 8, 15, 12, 18, 15, 20] })
+  showSparkline?: boolean
+}>(), { color: 'blue', change: '', note: '', negative: false, selected: false, interactive: false, showSparkline: true, points: () => [5, 10, 8, 15, 12, 18, 15, 20] })
 const emit = defineEmits<{ click: [] }>()
 </script>
 
@@ -32,7 +33,7 @@ const emit = defineEmits<{ click: [] }>()
     <strong class="metric-card__value">{{ value }}</strong>
     <div class="metric-card__bottom">
       <div><b v-if="change" :class="{ negative }">{{ negative ? '↓' : '↑' }} {{ change }}</b><small>{{ note }}</small></div>
-      <MiniLine :points="points" />
+      <MiniLine v-if="showSparkline" :points="points" />
     </div>
   </article>
 </template>

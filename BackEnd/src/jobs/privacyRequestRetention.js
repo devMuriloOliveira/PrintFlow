@@ -1,8 +1,10 @@
 import { env } from '../config/env.js'
-import { hasDatabase, query } from '../db/pool.js'
+import { hasDatabase, withPlatformAdmin } from '../db/pool.js'
 import { writeAuditEvent, writeOperationalNotification } from '../services/operationalEvents.js'
 
-export const runPrivacyRequestRetention = async ({ now = new Date(), runQuery = query, notify = writeOperationalNotification, audit = writeAuditEvent, databaseAvailable = hasDatabase } = {}) => {
+const platformQuery = (statement, params = []) => withPlatformAdmin((client) => client.query(statement, params))
+
+export const runPrivacyRequestRetention = async ({ now = new Date(), runQuery = platformQuery, notify = writeOperationalNotification, audit = writeAuditEvent, databaseAvailable = hasDatabase } = {}) => {
   if (!databaseAvailable) return { notified: 0, anonymized: 0 }
 
   const dueSoon = await runQuery(`

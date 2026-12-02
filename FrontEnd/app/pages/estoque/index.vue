@@ -10,6 +10,7 @@ const savingFilament = ref(false)
 const reconcilingPrintJobId = ref('')
 const inventory = ref<any>({ products: [], movements: [] })
 const pendingProductionMaterial = ref<any[]>([])
+const pendingMaterialError = ref('')
 const selectedProductId = ref('')
 const selectedFilamentId = ref('')
 const filamentSearch = ref('')
@@ -53,9 +54,13 @@ const refresh = async (forceAppData = false) => {
   loading.value = true
   try {
     await refreshAppData(forceAppData)
+    if (needsPendingMaterial.value) pendingMaterialError.value = ''
     const [overview, pending] = await Promise.all([
       needsOverview.value ? loadInventoryOverview() : Promise.resolve({ products: [], movements: [], total: 0 }),
-      needsPendingMaterial.value ? listPendingProductionMaterial().catch(() => []) : Promise.resolve([])
+      needsPendingMaterial.value ? listPendingProductionMaterial().catch((error: any) => {
+        pendingMaterialError.value = error?.data?.error || error?.message || 'Não foi possível consultar os consumos de produção pendentes.'
+        return []
+      }) : Promise.resolve([])
     ])
     if (needsOverview.value) inventory.value = overview
     pendingProductionMaterial.value = pending
@@ -131,10 +136,10 @@ watch(section, () => { if (process.client) void refresh() })
     <template v-else>
       <section v-if="section === 'visao'" class="stock-overview">
         <div class="metrics-grid metrics-grid--4">
-          <MetricCard label="Filamento disponível" :value="`${formatNumber(totalFilamentWeight / 1000)} kg`" icon="spool" note="Saldo físico atual" color="purple" />
-          <MetricCard label="Produtos disponíveis" :value="formatNumber(availableProductUnits)" icon="box" note="Prontos e não reservados" color="green" />
-          <MetricCard label="Produtos reservados" :value="formatNumber(reservedProductUnits)" icon="target" note="Separados para pedidos" color="blue" />
-          <MetricCard label="Reposições pendentes" :value="formatNumber(lowFilaments.length)" icon="alert" note="Abaixo do mínimo" color="orange" />
+          <MetricCard label="Filamento disponível" :value="`${formatNumber(totalFilamentWeight / 1000)} kg`" icon="spool" note="Saldo físico atual" color="purple" :show-sparkline="false" />
+          <MetricCard label="Produtos disponíveis" :value="formatNumber(availableProductUnits)" icon="box" note="Prontos e não reservados" color="green" :show-sparkline="false" />
+          <MetricCard label="Produtos reservados" :value="formatNumber(reservedProductUnits)" icon="target" note="Separados para pedidos" color="blue" :show-sparkline="false" />
+          <MetricCard label="Reposições pendentes" :value="formatNumber(lowFilaments.length)" icon="alert" note="Abaixo do mínimo" color="orange" :show-sparkline="false" />
         </div>
         <div class="dashboard-grid stock-overview__grid">
           <PanelCard title="Operação do estoque" subtitle="Escolha o que você precisa atualizar agora."><div class="stock-quick-grid">
@@ -144,6 +149,7 @@ watch(section, () => { if (process.client) void refresh() })
           </div></PanelCard>
           <PanelCard title="Alertas de reposição" subtitle="Filamentos que chegaram ao estoque mínimo."><div v-if="!lowFilaments.length" class="empty-state stock-empty"><div><span class="stock-empty__icon"><UiIcon name="check" /></span><h3>Estoque em dia</h3><p>Nenhum filamento precisa de reposição.</p></div></div><div v-else class="alerts-list"><div v-for="item in lowFilaments.slice(0, 5)" :key="item.id" class="alert-row"><span class="alert-row__icon"><UiIcon name="alert" /></span><div><strong>{{ item.name }}</strong><small>{{ formatNumber(item.remaining) }} g restantes · mínimo {{ formatNumber(item.minStock ?? 300) }} g</small></div><button class="btn" type="button" @click="selectFilament(item); navigateTo('/estoque?secao=filamentos')">Repor</button></div></div></PanelCard>
         </div>
+        <div v-if="pendingMaterialError" class="stock-guidance" role="alert"><span class="stock-guidance__icon"><UiIcon name="alert" /></span><div><strong>Consumos pendentes indisponíveis</strong><p>{{ pendingMaterialError }} O estoque pode ter baixas aguardando conciliação.</p><button class="btn" type="button" @click="refresh()">Tentar novamente</button></div></div>
         <PanelCard v-if="pendingProductionMaterial.length" title="Consumos de produção pendentes" subtitle="A impressão terminou, mas a baixa aguardou saldo ou conferência.">
           <div class="alerts-list"><div v-for="item in pendingProductionMaterial" :key="item.printJobId" class="alert-row"><span class="alert-row__icon"><UiIcon name="alert" /></span><div><strong>{{ item.title || `Impressão #${item.printJobId}` }}</strong><small>{{ item.filamentName }} · {{ formatNumber(item.consumptionGrams) }} g · {{ item.lastError || 'Aguardando reconciliação' }}</small></div><button class="btn btn--primary" type="button" :disabled="reconcilingPrintJobId === item.printJobId" @click="reconcilePendingMaterial(item)">{{ reconcilingPrintJobId === item.printJobId ? 'Conciliando...' : 'Conciliar' }}</button></div></div>
         </PanelCard>

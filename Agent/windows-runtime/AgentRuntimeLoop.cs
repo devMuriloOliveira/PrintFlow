@@ -66,7 +66,7 @@ public sealed class AgentRuntimeLoop(
                         status.SetCloudConnected(false);
                         if (!string.IsNullOrWhiteSpace(initialized.Error))
                         {
-                            log?.Invoke($"Pareamento aguardando: {initialized.Error}");
+                            log?.Invoke("Pareamento aguardando; nova tentativa programada.");
                             await Task.Delay(retryDelay, cancellationToken);
                             retryDelay = NextDelay(retryDelay, _retryMaxInterval);
                         }
@@ -80,14 +80,14 @@ public sealed class AgentRuntimeLoop(
                     }
 
                     retryDelay = _retryInitialInterval;
-                    log?.Invoke($"Conectado ao Filamind como {initialized.Credentials.MachineName}.");
+                    log?.Invoke("Conectado ao Filamind.");
                     await RunConnectedAsync(initialized.Credentials, cancellationToken);
                 }
-                catch (AgentCredentialsRejectedException error)
+                catch (AgentCredentialsRejectedException)
                 {
                     status.SetCloudConnected(false);
                     await credentialStore.ClearAsync(cancellationToken);
-                    log?.Invoke($"Credencial do Agent recusada; aguardando novo pareamento: {error.Message}");
+                    log?.Invoke("Credencial do Agent recusada; aguardando novo pareamento.");
                     retryDelay = _retryInitialInterval;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -97,7 +97,7 @@ public sealed class AgentRuntimeLoop(
                 catch (Exception error)
                 {
                     status.SetCloudConnected(false);
-                    log?.Invoke($"Falha no ciclo do Agent: {error.GetType().Name}: {error.Message}");
+                    log?.Invoke($"Falha no ciclo do Agent: {error.GetType().Name}");
                     await Task.Delay(retryDelay, cancellationToken);
                     retryDelay = NextDelay(retryDelay, _retryMaxInterval);
                 }
@@ -160,7 +160,7 @@ public sealed class AgentRuntimeLoop(
             catch (Exception error)
             {
                 status.SetCloudConnected(false);
-                log?.Invoke($"Heartbeat falhou: {error.GetType().Name}: {error.Message}");
+                log?.Invoke($"Heartbeat falhou: {error.GetType().Name}");
             }
 
             await Task.Delay(_heartbeatInterval, cancellationToken);
@@ -193,7 +193,7 @@ public sealed class AgentRuntimeLoop(
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception error)
             {
-                log?.Invoke($"Consulta de comandos falhou: {error.GetType().Name}: {error.Message}");
+                log?.Invoke($"Consulta de comandos falhou: {error.GetType().Name}");
                 delay = mode switch
                 {
                     "websocket" => _webSocketCommandPollInterval,

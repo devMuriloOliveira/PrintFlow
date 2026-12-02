@@ -55,7 +55,7 @@ jobs:
             command: node ../scripts/check-agent-release-contract.mjs && node ../scripts/validate-agent-package.mjs && npm test
           - name: frontend
             path: FrontEnd
-            command: npm run build
+            command: node --test test/*.test.cjs && npm run build
           - name: admin-frontend
             path: AdminFrontEnd
             command: npm run build
@@ -112,6 +112,18 @@ jobs:
           /usr/lib/postgresql/16/bin/pg_restore --version
       - run: npm ci
         working-directory: BackEnd
+      - name: Prepare isolated query-test roles
+        run: >-
+          psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE reports_test LOGIN PASSWORD 'restore-test-only'; CREATE ROLE dashboard_test LOGIN PASSWORD 'restore-test-only'; GRANT CONNECT, TEMPORARY ON DATABASE postgres TO reports_test, dashboard_test"
+        env:
+          PGPASSWORD: restore-test-only
+      - name: Exercise report and dashboard queries in isolated PostgreSQL
+        run: node --test test/reports-postgres.integration.test.js test/dashboard-operational-postgres.integration.test.js
+        working-directory: BackEnd
+        env:
+          FILA_REPORTS_TEST_PORT: '5432'
+          FILA_DASHBOARD_TEST_PORT: '5432'
+          PGPASSWORD: restore-test-only
       - run: npm run test:backup-restore
         working-directory: BackEnd
         env:

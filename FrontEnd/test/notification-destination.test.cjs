@@ -39,12 +39,14 @@ for (const component of ['app/components/AppHeader.vue', 'app/pages/notificacoes
     const body = vue.match(/const openNotification = \(notification: OperationalNotification\) => \{[\s\S]*?\n\}/)?.[0]
     assert.ok(body, 'ação de abertura encontrada')
     const code = ts.transpileModule(`${body}\nexports.openNotification = openNotification`, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText
-    let finishRead
+    let finishRead, rejectRead
     const destinations = []
     const messages = []
     const context = {
       exports: {}, notificationDestination,
       markNotificationRead: () => new Promise(resolve => { finishRead = resolve }),
+      $fetch: () => new Promise((resolve, reject) => { finishRead = resolve; rejectRead = reject }),
+      config: { public: { apiBase: '' } }, auth: { authHeaders: { value: {} } }, refreshNotifications: async () => {}, Date, encodeURIComponent,
       navigateTo: destination => destinations.push(destination),
       notify: message => messages.push(message),
       notificationsOpen: { value: true }
@@ -53,7 +55,9 @@ for (const component of ['app/components/AppHeader.vue', 'app/pages/notificacoes
     context.exports.openNotification({ id: '1', type: 'print.started' })
     assert.deepEqual(destinations, ['/impressoras'])
     assert.equal(messages.length, 0)
-    finishRead(false)
+    if (component.includes('pages/notificacoes')) rejectRead(new Error('offline'))
+    else finishRead(false)
+    await Promise.resolve()
     await Promise.resolve()
     assert.equal(messages.length, 1)
 

@@ -155,7 +155,7 @@ export const readRoutes = {
     }
     const tenantId = await getTenantId(req)
     return listFinancialHistory(tenantId, url.searchParams.get('resource'), url.searchParams.get('resourceId'), {
-      from: url.searchParams.get('from'), to: url.searchParams.get('to'), limit: url.searchParams.get('limit'), offset: url.searchParams.get('offset')
+      from: url.searchParams.get('from'), to: url.searchParams.get('to'), search: url.searchParams.get('search'), limit: url.searchParams.get('limit'), offset: url.searchParams.get('offset')
     })
   }
 }

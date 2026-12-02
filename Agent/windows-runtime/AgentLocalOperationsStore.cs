@@ -119,7 +119,7 @@ public sealed class AgentLocalOperationsStore : IDisposable
             while (reader.Read()) interrupted.Add((reader.GetString(0), reader.GetString(1)));
         }
         foreach (var item in interrupted)
-            RecordResult(item.Id, new { success = false, error = "Comando interrompido por reinicio do Fila Agent. A execucao nao foi repetida por seguranca.", code = "agent_restarted", commandType = item.Type });
+            RecordResult(item.Id, new { success = false, error = "Comando interrompido por reinicio do Fila Agent. A execucao nao foi repetida por seguranca. Confira o estado da impressora antes de tentar novamente.", code = "agent_restarted", commandType = item.Type });
         return interrupted.Count;
     }
 

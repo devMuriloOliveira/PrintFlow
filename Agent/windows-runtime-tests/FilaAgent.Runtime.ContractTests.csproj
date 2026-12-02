@@ -9,5 +9,6 @@
     <ProjectReference Include="..\windows-runtime\FilaAgent.Runtime.csproj" />
     <ProjectReference Include="..\windows-release-tool\FilaAgent.ReleaseTool.csproj" />
     <Compile Include="..\windows-host\NativeProtocol.cs" Link="NativeProtocol.cs" />
+    <Compile Include="..\windows-host\AgentFileLog.cs" Link="AgentFileLog.cs" />
   </ItemGroup>
 </Project>

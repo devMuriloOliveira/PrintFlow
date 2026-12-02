@@ -2,17 +2,58 @@
 import { notificationDestination } from '~/utils/notificationDestination'
 import type { OperationalNotification } from '~/composables/useOperationalNotifications'
 
-const { notifications, unreadCount, loading, refreshNotifications, markNotificationRead } = useOperationalNotifications()
+const { unreadCount, loading, refreshNotifications } = useOperationalNotifications()
 const { notify } = useUi()
-const openNotification = (notification: OperationalNotification) => {
-  const destination = notificationDestination(notification.type)
-  void markNotificationRead(notification.id).then((marked) => {
-    if (!marked) notify('Não foi possível marcar a notificação como lida.', 'info')
-  })
-  if (destination) void navigateTo(destination)
-}
 const auth = useAuth()
 const config = useRuntimeConfig()
+const { settings } = useAppData()
+const pageSize = 25
+const page = ref(0)
+const history = ref<OperationalNotification[]>([])
+const historyLoading = ref(false)
+const historyError = ref(false)
+const failedPage = ref(0)
+const hasNext = ref(false)
+let historyRequest = 0
+const notifications = computed(() => {
+  const preferences = (settings.value?.preferences || {}) as Record<string, unknown>
+  return history.value.filter((notification) => {
+    if (notification.type.startsWith('print.') || notification.type.startsWith('agent.')) return preferences.productionAlerts !== false
+    if (notification.type.startsWith('marketplace.')) return preferences.marketplaceAlerts !== false
+    return true
+  })
+})
+const loadHistory = async (targetPage = page.value) => {
+  if (!auth.authHeaders.value.Authorization) return
+  const request = ++historyRequest
+  historyLoading.value = true
+  historyError.value = false
+  try {
+    const rows = await $fetch<OperationalNotification[]>(`${String(config.public.apiBase || '').replace(/\/$/, '')}/api/operational-notifications`, {
+      headers: auth.authHeaders.value, query: { limit: pageSize + 1, offset: targetPage * pageSize }
+    })
+    if (request !== historyRequest) return
+    history.value = rows.slice(0, pageSize)
+    hasNext.value = rows.length > pageSize
+    page.value = targetPage
+  } catch {
+    if (request === historyRequest) { historyError.value = true; failedPage.value = targetPage }
+  } finally {
+    if (request === historyRequest) historyLoading.value = false
+  }
+}
+const openNotification = (notification: OperationalNotification) => {
+  const destination = notificationDestination(notification.type)
+  if (!notification.readAt) {
+    void $fetch(`${String(config.public.apiBase || '').replace(/\/$/, '')}/api/operational-notifications/${encodeURIComponent(notification.id)}/read`, {
+      method: 'POST', headers: auth.authHeaders.value, body: {}
+    }).then(() => {
+      notification.readAt = new Date().toISOString()
+      void refreshNotifications()
+    }).catch(() => notify('Não foi possível marcar a notificação como lida.', 'info'))
+  }
+  if (destination) void navigateTo(destination)
+}
 const health = ref<{ offlineAgents: number; activePrints: number; queuedPrints: number; pendingConfirmations: number; pendingAlerts: number; integrationsWithError: number; checkedAt: string } | null>(null)
 const healthLoading = ref(false)
 
@@ -39,7 +80,7 @@ const refreshHealth = async () => {
     healthLoading.value = false
   }
 }
-const refreshAll = () => { void refreshNotifications(); void refreshHealth() }
+const refreshAll = () => { void refreshNotifications(); void refreshHealth(); void loadHistory(page.value) }
 onMounted(() => { refreshAll() })
 </script>
 
@@ -59,9 +100,10 @@ onMounted(() => { refreshAll() })
       <small v-if="health" style="display:block;margin-top:10px;color:var(--muted)">Atualizado em {{ notificationTime(health.checkedAt) }} · {{ health.pendingConfirmations }} confirmação(ões) pendente(s) · {{ health.integrationsWithError }} integração(ões) com atenção.</small>
     </PanelCard>
 
-    <PanelCard title="Central de notificações" :subtitle="unreadCount ? `${unreadCount} não lida${unreadCount === 1 ? '' : 's'}` : 'Tudo em dia'">
-      <div v-if="loading && !notifications.length" class="empty-state"><div><h3>Consultando notificações</h3></div></div>
-      <div v-else-if="!notifications.length" class="empty-state"><div><div class="empty-state__icon"><UiIcon name="bell" /></div><h3>Nenhuma notificação operacional</h3><p>Os avisos relevantes aparecerão aqui.</p></div></div>
+    <PanelCard title="Central de notificações" :subtitle="unreadCount ? `${unreadCount} não lida${unreadCount === 1 ? '' : 's'} entre as recentes` : 'Nenhuma não lida entre as recentes'">
+      <div v-if="historyError" role="alert" class="empty-state"><div><h3>Não foi possível carregar o histórico</h3><button class="btn" type="button" @click="loadHistory(failedPage)">Tentar novamente</button></div></div>
+      <div v-else-if="historyLoading && !history.length" class="empty-state"><div><h3>Consultando notificações</h3></div></div>
+      <div v-else-if="!notifications.length" class="empty-state"><div><div class="empty-state__icon"><UiIcon name="bell" /></div><h3>Nenhuma notificação nesta página</h3><p>Outras páginas podem conter avisos anteriores.</p></div></div>
       <div v-else class="notification-list">
         <button v-for="notification in notifications" :key="notification.id" class="notification-row" type="button" :class="{ 'notification-row--read': notification.readAt }" @click="openNotification(notification)">
           <span class="notification-row__icon"><UiIcon name="bell" :size="18" /></span>
@@ -69,11 +111,17 @@ onMounted(() => { refreshAll() })
           <span class="notification-row__meta"><span class="badge" :class="severityClass(notification.severity)">{{ severityLabel(notification.severity) }}</span><small>{{ notificationTime(notification.createdAt) }}</small></span>
         </button>
       </div>
+      <div class="notification-pagination" aria-label="Paginação do histórico">
+        <button class="btn" type="button" :disabled="page === 0 || historyLoading" @click="loadHistory(page - 1)">Anterior</button>
+        <span>Página {{ page + 1 }}</span>
+        <button class="btn" type="button" :disabled="!hasNext || historyLoading" @click="loadHistory(page + 1)">Próxima</button>
+      </div>
     </PanelCard>
   </div>
 </template>
 
 <style scoped>
+.notification-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
 .notification-list { display: grid; gap: 8px; }
 .notification-row { width: 100%; display: grid; grid-template-columns: 38px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 13px; border: 1px solid #e5eaf2; border-radius: 10px; background: #fff; text-align: left; cursor: pointer; }
 .notification-row:not(.notification-row--read) { border-left: 3px solid var(--blue); }.notification-row--read { opacity: .68; }

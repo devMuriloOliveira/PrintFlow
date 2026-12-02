@@ -26,7 +26,7 @@ public sealed class AgentCommandPollingService(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception error)
         {
-            log?.Invoke($"Outbox de metricas continuara tentando: {error.GetType().Name}: {error.Message}");
+            log?.Invoke($"Outbox de metricas continuara tentando: {error.GetType().Name}");
         }
 
         try
@@ -36,7 +36,7 @@ public sealed class AgentCommandPollingService(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception error)
         {
-            log?.Invoke($"Outbox de eventos continuara tentando: {error.GetType().Name}: {error.Message}");
+            log?.Invoke($"Outbox de eventos continuara tentando: {error.GetType().Name}");
         }
 
         await printerCommands.FlushPendingCompletionsAsync(credentials, cancellationToken);
