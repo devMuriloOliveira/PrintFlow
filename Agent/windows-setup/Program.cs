@@ -200,6 +200,15 @@ internal static class Program
 
     private static int ValidateEmbeddedPackage()
     {
+        // Exercise the native library from the standalone setup, before installation
+        // can inspect or migrate a user's operations database.
+        using (var database = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:"))
+        {
+            database.Open();
+            using var command = database.CreateCommand();
+            command.CommandText = "SELECT sqlite_version()";
+            Console.WriteLine($"SQLite nativo validado ({command.ExecuteScalar()}).");
+        }
         ValidateThirdPartyLicenseResources();
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("FilaAgentSetup.AgentPackage.zip")
             ?? throw new InvalidDataException("Payload ZIP nao foi embutido no instalador.");

@@ -1,10 +1,49 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 
 const workflowPath = new URL('../../.github/workflows/agent-validation.yml', import.meta.url)
 const foldedCommands = workflow => [...workflow.matchAll(/^        run: >-\r?\n((?:          .*(?:\r?\n|$))+)/gm)]
   .map(match => match[1].trim().replace(/\s+/g, ' '))
+
+test('step CMD retorna do npm e executa ambas as suites; falha no npm interrompe o step', {
+  skip: process.platform !== 'win32'
+}, async () => {
+  const workflow = await readFile(workflowPath, 'utf8')
+  const step = workflow.match(/- name: Install dependencies and test Agent\r?\n[\s\S]*?        run: \|\r?\n((?:          .*(?:\r?\n|$))+)/)?.[1]
+  assert.ok(step, 'dependency and test step must exist')
+  const commands = step.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  assert.equal(commands.length, 4)
+  assert.match(commands[2], /^dotnet run --project windows-runtime-tests\\FilaAgent\.Runtime\.ContractTests\.csproj --configuration Release \|\| exit \/b 1$/)
+  assert.match(commands[3], /^dotnet run --project windows-maintenance-tests\\FilaAgent\.Maintenance\.ContractTests\.csproj --configuration Release \|\| exit \/b 1$/)
+  const fixtureDir = await mkdtemp(path.join(tmpdir(), 'fila-agent-workflow-cmd-'))
+  try {
+    await writeFile(path.join(fixtureDir, 'npm.cmd'), '@echo off\r\necho npm:%*\r\nexit /b %FILA_TEST_NPM_EXIT%\r\n')
+    // Replace only suite processes with external Node markers; retain the actual
+    // npm commands and CMD control flow from the workflow under test.
+    const instrumented = commands.map((command, index) => index < 2 ? command
+      : `"${process.execPath}" -e "console.log('suite:${index === 2 ? 'runtime' : 'maintenance'}')" || exit /b 1`)
+    const batchPath = path.join(fixtureDir, 'step.cmd')
+    await writeFile(batchPath, `@echo off\r\n${instrumented.join('\r\n')}\r\n`)
+    for (const npmExit of ['0', '7']) {
+      const result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', batchPath], {
+        cwd: fixtureDir,
+        encoding: 'utf8',
+        env: { ...process.env, FILA_TEST_NPM_EXIT: npmExit }
+      })
+      assert.ifError(result.error)
+      assert.equal(result.status, npmExit === '0' ? 0 : 1, result.stderr)
+      assert.deepEqual(result.stdout.trim().split(/\r?\n/), npmExit === '0'
+        ? ['npm:ci --omit=dev', 'npm:test', 'suite:runtime', 'suite:maintenance']
+        : ['npm:ci --omit=dev'])
+    }
+  } finally {
+    await rm(fixtureDir, { recursive: true, force: true })
+  }
+})
 
 test('validacao do Agent permite push apenas na feature/Alex e execucao manual sem permissao de publicacao', async () => {
   const workflow = await readFile(workflowPath, 'utf8')
@@ -37,7 +76,8 @@ test('assinatura usa identidade existente e prepara apenas metadados locais ante
   assert.match(workflow, /FILA_AGENT_DEV_CERT_PFX_BASE64: \$\{\{ secrets\.FILA_AGENT_DEV_CERT_PFX_BASE64 \|\| secrets\.PRINTFLOW_AGENT_DEV_CERT_PFX_BASE64 \}\}/)
   assert.match(workflow, /FILA_AGENT_DEV_CERT_PASSWORD: \$\{\{ secrets\.FILA_AGENT_DEV_CERT_PASSWORD \|\| secrets\.PRINTFLOW_AGENT_DEV_CERT_PASSWORD \}\}/)
   assert.doesNotMatch(workflow, /New-SelfSignedCertificate|upload-artifact|echo %FILA_AGENT_DEV_CERT/)
-  assert.ok(workflow.indexOf('npm test') < workflow.indexOf(' package --output-dir'))
+  const agentTestCommand = workflow.indexOf('call npm.cmd test || exit /b 1')
+  assert.ok(agentTestCommand >= 0 && agentTestCommand < workflow.indexOf(' package --output-dir'))
   assert.ok(workflow.indexOf(' prepare-release --tag') < workflow.indexOf('node test\\windows-native-install-e2e.mjs'))
   const signingStep = workflow.slice(workflow.indexOf('      - name: Build signed validation package'), workflow.indexOf('      - name: Download exact 0.1.37 baseline'))
   assert.match(signingStep, /secrets\.FILA_AGENT_DEV_CERT_PFX_BASE64/)

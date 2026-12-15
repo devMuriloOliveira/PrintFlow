@@ -58,8 +58,8 @@ jobs:
         working-directory: Agent
         shell: cmd
         run: |
-          npm ci --omit=dev || exit /b 1
-          npm test || exit /b 1
+          call npm.cmd ci --omit=dev || exit /b 1
+          call npm.cmd test || exit /b 1
           dotnet run --project windows-runtime-tests\FilaAgent.Runtime.ContractTests.csproj --configuration Release || exit /b 1
           dotnet run --project windows-maintenance-tests\FilaAgent.Maintenance.ContractTests.csproj --configuration Release || exit /b 1
 

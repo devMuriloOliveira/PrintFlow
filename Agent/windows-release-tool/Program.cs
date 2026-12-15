@@ -135,7 +135,13 @@ internal static class Program
 
         var setupExecutable = Path.Combine(setupOutput, "FilaAgentSetup.exe");
         if (!File.Exists(setupExecutable)) throw new FileNotFoundException("Executavel nativo do instalador nao foi gerado.", setupExecutable);
-        await RunRequiredAsync(setupExecutable, ["--validate-embedded-package"], agentRoot, TimeSpan.FromMinutes(1));
+        // Validate exactly what is distributed: the EXE without publish sidecars.
+        // Running in setupOutput can hide missing bundled native dependencies.
+        var standaloneSetupDirectory = Path.Combine(buildRoot, "standalone-setup-validation");
+        Directory.CreateDirectory(standaloneSetupDirectory);
+        var standaloneSetup = Path.Combine(standaloneSetupDirectory, "FilaAgentSetup.exe");
+        File.Copy(setupExecutable, standaloneSetup);
+        await RunRequiredAsync(standaloneSetup, ["--validate-embedded-package"], standaloneSetupDirectory, TimeSpan.FromMinutes(1));
         if (options.SignDev)
         {
             await SignAsync(agentRoot, options.CertificatePfx, certificatePath!, [setupExecutable]);
