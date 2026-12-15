@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { assertRollbackDatabaseFixture, checkpointRollbackDatabase, createRollbackDatabaseFixture, readRollbackMigrationCount } from './windows-update-rollback-fixture.mjs'
 import { assertLegacyRollbackFixture, seedLegacyRollbackFixture } from './windows-legacy-rollback-fixture.mjs'
+import { sanitizeLogValue } from '../src/logging/fileLogger.js'
 
 const [setupArgument, zipArgument, previousSetupArgument, previousZipArgument, previousVersionArgument,
   signedUpdateReleaseDirectoryArgument] = process.argv.slice(2)
@@ -177,14 +178,14 @@ const run = (file, args, timeoutMs = 180_000) => new Promise((resolve, reject) =
   })
 })
 
-const task = (operation, required = true, name = activeTaskName) => {
+const task = (operation, required = true, name = activeTaskName, failureDiagnostics = '') => {
   const result = spawnSync('schtasks.exe', [operation, '/TN', name, ...(operation === '/Delete' ? ['/F'] : [])], {
     encoding: 'utf8',
     windowsHide: true,
     timeout: 15_000
   })
   if (required && result.status !== 0) {
-    throw new Error(`schtasks ${operation} failed (${result.status}): ${(result.stderr || result.stdout).trim()}`)
+    throw new Error(`schtasks ${operation} failed (${result.status}): ${(result.stderr || result.stdout).trim()}\n${failureDiagnostics}`)
   }
   return result
 }
@@ -432,12 +433,13 @@ try {
     setupForInstall = setup
     zipForInstall = zip
     const legacyValidationFailure = await install(['--assisted-legacy-update', '--test-fail-after-validation'])
-    assert.equal(legacyValidationFailure.code, 1, 'legacy candidate validation failure must abort installation')
-    assert.match(legacyValidationFailure.installerLog || '', /Falha de rollback simulada depois da validacao do banco/,
-      'legacy rollback did not reach candidate migration; the real 0.1.37 transition remains blocked')
+    const legacyDiagnostics = formatInstallerDiagnostics(legacyValidationFailure, [pairCode, 'e2e-only-secret'])
+    assert.equal(legacyValidationFailure.code, 1, `legacy candidate validation failure must abort installation\n${legacyDiagnostics}`)
+    assert.ok(/Falha de rollback simulada depois da validacao do banco/.test(legacyValidationFailure.installerLog || ''),
+      `legacy rollback did not reach candidate migration; the real 0.1.37 transition remains blocked\n${legacyDiagnostics}`)
     // Assisted recovery intentionally reuses the requested task name while
     // changing its executable back to the restored baseline host.
-    task('/Query', true, taskName)
+    task('/Query', true, taskName, legacyDiagnostics)
     assert.notEqual(task('/Query', false, legacyTaskName).status, 0,
       'assisted recovery must not leave a second legacy startup task')
     activeTaskName = taskName
@@ -661,6 +663,20 @@ try {
   if (apiServer?.listening) await new Promise(resolve => apiServer.close(resolve))
   if (legacyHostProcess && legacyHostProcess.exitCode === null && legacyHostProcess.signalCode === null) legacyHostProcess.kill()
   if (installed || await exists(installRoot) || await exists(testDataRoot)) await cleanup()
+}
+
+function formatInstallerDiagnostics(result, sensitiveValues = []) {
+  let text = sanitizeLogValue([
+    `installer exit: ${result.code}`,
+    `installer log:\n${(result.installerLog || '(unavailable)').slice(-16_000)}`,
+    `stderr:\n${(result.stderr || '').slice(-2_000)}`,
+    `observations:\n${(result.observations || '').slice(-4_000)}`
+  ].join('\n'))
+    .replace(/(\bbasic\s+)[^\s]+/gi, '$1[REDACTED]')
+    .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1[REDACTED]@')
+    .replace(/(["']?(?:agentSecret|secret|password|access[_-]?code|pairingCode|api[_-]?key|accessToken|token|credential)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\r\n]+)/gi, '$1[REDACTED]')
+  for (const secret of sensitiveValues.filter(Boolean)) text = text.split(secret).join('[REDACTED]')
+  return text.slice(-24_000)
 }
 
 async function exists(file) {

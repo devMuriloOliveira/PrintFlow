@@ -1,6 +1,32 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
+import { sanitizeLogValue } from '../src/logging/fileLogger.js'
+
+test('legacy rollback errors retain recovery details and hide credentials in installer diagnostics', async () => {
+  const source = await readFile(new URL('./windows-native-install-e2e.mjs', import.meta.url), 'utf8')
+  const formatter = source.match(/function formatInstallerDiagnostics\(result, sensitiveValues = \[\]\) \{[\s\S]*?\n\}(?=\r?\n)/)?.[0]
+  assert.ok(formatter, 'rollback failures must have a sanitizing diagnostic formatter')
+  const format = runInNewContext(`(${formatter})`, { sanitizeLogValue })
+  const output = format({
+    code: 1,
+    installerLog: 'AggregateException: Preserve recovery files\nRecoveryError: support DLL missing\nAuthorization: Bearer bearer-value\nAuthorization: Basic basic-value\n{"agentSecret":"secret-value","password":"password-value"}\nhttps://user:pass@127.0.0.1/log?token=query-value\nPair E2E-PAIR with e2e-only-secret',
+    stderr: 'recover failed', observations: 'health=offline'
+  }, ['E2E-PAIR', 'e2e-only-secret'])
+  assert.match(output, /RecoveryError: support DLL missing/)
+  assert.match(output, /AggregateException/)
+  assert.match(output, /recover failed/)
+  assert.match(output, /health=offline/)
+  for (const secret of ['bearer-value', 'basic-value', 'secret-value', 'password-value', 'user:pass', 'query-value', 'E2E-PAIR', 'e2e-only-secret']) {
+    assert.ok(!output.includes(secret), `diagnostics exposed ${secret}`)
+  }
+  const scenario = source.slice(source.indexOf("if (previousSetup && initialVersion === '0.1.37')"), source.indexOf('if (signedUpdateReleaseDirectory) {'))
+  assert.match(scenario, /const legacyDiagnostics = formatInstallerDiagnostics\(legacyValidationFailure, \[pairCode, 'e2e-only-secret'\]\)/)
+  assert.match(scenario, /task\('\/Query', true, taskName, legacyDiagnostics\)/,
+    'missing recovered startup task must expose the earlier recovery failure')
+  assert.match(source, /schtasks \$\{operation\} failed[\s\S]*\$\{failureDiagnostics\}/)
+})
 
 test('native E2E verifies the released legacy database before any successful upgrade', async () => {
   const source = await readFile(new URL('./windows-native-install-e2e.mjs', import.meta.url), 'utf8')
