@@ -75,17 +75,19 @@ export const requestTenantDeletion = async (user, payload, req) => {
       insert into tenant_deletion_requests (id, tenant_id, requested_by, scheduled_for, evidence)
       values ($1, $2, $3, $4, $5::jsonb)
     `, [id, user.tenantId, String(user.id), scheduledFor, JSON.stringify(evidence)])
-    await client.query(`update refresh_tokens set revoked_at = coalesce(revoked_at, now()) where tenant_id = $1 and revoked_at is null`, [user.tenantId])
+    // MFA completion holds a shared user lock through session creation. Wait
+    // before scanning refresh rows so its newly committed session is revoked.
     await client.query(`update users set token_version = token_version + 1, updated_at = now() where tenant_id = $1`, [user.tenantId])
+    await client.query(`update refresh_tokens set revoked_at = coalesce(revoked_at, now()) where tenant_id = $1 and revoked_at is null`, [user.tenantId])
     await writeAuditEvent(user.tenantId, { action: 'tenant.deletion.requested', actorType: 'user', actorId: user.id, entityType: 'tenant', entityId: user.tenantId, details: { scheduledFor: scheduledFor.toISOString() } }, client)
     await appendDeletionAudit(client, { requestId: id, type: 'requested', evidence, ipHash: requestIpHash(req), userAgent: requestAgent(req) })
     return { id, scheduledFor: scheduledFor.toISOString(), alreadyPending: false }
   })
 }
 
-export const cancelTenantDeletionOnLogin = async (user, req) => {
+export const cancelTenantDeletionOnLogin = async (user, req, existingClient) => {
   if (!hasDatabase) return false
-  return withTenant(user.tenantId, async (client) => {
+  const cancel = async (client) => {
     const result = await client.query(`
       update tenant_deletion_requests set status = 'cancelled', cancelled_at = now(), cancellation_reason = 'owner_login'
        where tenant_id = $1 and status = 'pending'
@@ -97,7 +99,8 @@ export const cancelTenantDeletionOnLogin = async (user, req) => {
     await appendDeletionAudit(client, { requestId: request.id, type: 'cancelled', evidence, ipHash: requestIpHash(req), userAgent: requestAgent(req) })
     await writeAuditEvent(user.tenantId, { action: 'tenant.deletion.cancelled', actorType: 'user', actorId: user.id, entityType: 'tenant', entityId: user.tenantId }, client)
     return true
-  })
+  }
+  return existingClient ? cancel(existingClient) : withTenant(user.tenantId, cancel)
 }
 
 export const listTenantDeletionAudit = async (limit = 100) => {

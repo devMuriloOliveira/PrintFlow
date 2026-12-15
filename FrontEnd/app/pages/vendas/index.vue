@@ -418,7 +418,7 @@ const marketplaceBars = computed(() => {
 </script>
 <template>
   <div>
-    <PageHeader title="Vendas" subtitle="Gerencie seus pedidos e acompanhe o desempenho das suas vendas."><NuxtLink class="btn btn--primary" :to="subscription.isLimitReached('ordersMonthly') ? subscription.upgradePath : '/vendas/novo'"><UiIcon :name="subscription.isLimitReached('ordersMonthly') ? 'lock' : 'plus'"/>{{ subscription.isLimitReached('ordersMonthly') ? 'Limite atingido · Upgrade' : 'Nova Venda' }}</NuxtLink></PageHeader>
+    <PageHeader title="Vendas" subtitle="Gerencie seus pedidos e acompanhe o desempenho das suas vendas."><NuxtLink class="btn btn--primary" to="/vendas/novo"><UiIcon name="plus"/>Nova Venda</NuxtLink></PageHeader>
     <PlanLimitNotice resource="ordersMonthly" label="pedidos deste mês" remaining-text="Pedidos já registrados, produção, envio e histórico continuam disponíveis normalmente." />
     <div class="sales-period-action">
       <span id="sales-selected-period" class="sales-period-action__summary" aria-live="polite">{{ periodLabel }}</span>

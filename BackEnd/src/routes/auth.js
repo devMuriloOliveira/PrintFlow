@@ -4,12 +4,13 @@ import { sendJson } from '../http/response.js'
 import { env } from '../config/env.js'
 import { clearRefreshCookie, createRefreshCookie, readRefreshCookie } from '../http/cookies.js'
 import { getClientIp } from '../http/clientIp.js'
-import { changeUserPassword, consumeAuthEmailCode, consumeAuthEmailToken, consumeMfaChallenge, createAuthEmailCode, createAuthEmailToken, createMfaChallenge, createMfaSetup, createSession, disableUserMfa, enableUserMfa, findActiveUserByEmail, findActiveUserById, isUserMfaEnabled, listUserSessions, loginOrRegisterGoogleUser, loginUser, markEmailVerified, registerUser, resetUserPassword, revokeAllUserSessions, revokeRefreshSession, revokeUserSession, rotateRefreshToken, touchUserSession, validateAccessPayload, verifyUserCurrentPassword, verifyUserMfa } from '../repositories/authRepository.js'
+import { changeUserPassword, consumeAuthEmailCode, consumeAuthEmailToken, createAuthEmailCode, createAuthEmailToken, createEmailVerificationToken, createMfaChallenge, createMfaSetup, createSession, disableUserMfa, enableUserMfa, findActiveUserByEmail, isUserMfaEnabled, listUserSessions, loginOrRegisterGoogleUser, loginUser, markEmailVerified, registerUser, resetUserPassword, revokeAllUserSessions, revokeRefreshSession, revokeUserSession, rotateRefreshToken, touchUserSession, validateAccessPayload, verifyUserCurrentPassword } from '../repositories/authRepository.js'
 import { otpauthUri } from '../services/mfa.js'
 import { isEmailDeliveryConfigured, sendAuthEmail } from '../services/email.js'
 import { acceptInvitation } from '../repositories/invitationsRepository.js'
 import { cancelTenantDeletionOnLogin, requestTenantDeletion } from '../services/tenantDeletion.js'
 import { verifyGoogleCredential } from '../services/googleAuth.js'
+import { completeMfaLogin, rotateUserMfaRecoveryCodes, userMfaRecoveryStatus } from '../repositories/authRepository.js'
 
 const authPayload = (user, session) => {
   const accessToken = createToken(user, session)
@@ -36,9 +37,14 @@ const sessionMetadata = (req) => {
 }
 
 const sendAuth = (res, status, user, session, extra = {}) => sendJson(res, status, {
-  ...authPayload(user, session),
+  ...authPayload(session.user || user, session),
   ...extra
 }, { 'Set-Cookie': createRefreshCookie(session.refreshToken) })
+
+const isMfaPrivileged = (user) => user.role === 'owner' || user.platformRole === 'platform_super_admin'
+const requiresMfa = async (user) => env.authRequireMfaForPrivileged
+  && isMfaPrivileged(user)
+  && await isUserMfaEnabled(user.id)
 
 // Uma request pode passar por autenticação global, autorização e pelo handler
 // específico. Reutilizar a mesma promessa evita validar o JWT e tocar a sessão
@@ -62,12 +68,20 @@ export const getAuthUser = async (req) => {
   return resolution
 }
 
+const sendEmailVerification = async (userId) => {
+  try {
+    const issued = await createEmailVerificationToken(userId)
+    if (issued) await sendAuthEmail({ email: issued.email, subject: 'Confirme seu e-mail no Filamind', text: `Confirme seu cadastro em ate 15 minutos: ${env.appPublicUrl}/verificar-email?token=${encodeURIComponent(issued.token)}` })
+  } catch {
+    console.warn('Falha ao enviar e-mail de confirmacao de cadastro.')
+  }
+}
+
 export const handleRegister = async (req, res) => {
   if (env.authRequireEmailVerification && !isEmailDeliveryConfigured()) return sendJson(res, 503, { error: 'Confirmacao de e-mail ainda nao configurada.' })
   const user = await registerUser(await readJsonBody(req))
   if (env.authRequireEmailVerification) {
-    const { token } = await createAuthEmailToken(user.id, 'verify_email')
-    if (isEmailDeliveryConfigured()) await sendAuthEmail({ email: user.email, subject: 'Confirme seu e-mail no Filamind', text: `Confirme seu cadastro em ate 15 minutos: ${env.appPublicUrl}/verificar-email?token=${encodeURIComponent(token)}` })
+    await sendEmailVerification(user.id)
     return sendJson(res, 202, { user, verificationRequired: true })
   }
   const session = await createSession(user, undefined, sessionMetadata(req))
@@ -76,8 +90,8 @@ export const handleRegister = async (req, res) => {
 
 export const handleLogin = async (req, res) => {
   const user = await loginUser(await readJsonBody(req))
-  if (env.authRequireMfaForPrivileged && ['owner', 'platform_super_admin'].includes(String(user.role || user.platformRole || '')) && await isUserMfaEnabled(user.id)) {
-    const challenge = await createMfaChallenge(user.id)
+  if (await requiresMfa(user)) {
+    const challenge = await createMfaChallenge(user.id, user.tokenVersion)
     return sendJson(res, 202, { mfaRequired: true, challengeToken: challenge.token })
   }
   const deletionCancelled = await cancelTenantDeletionOnLogin(user, req)
@@ -91,6 +105,10 @@ export const handleGoogleLogin = async (req, res) => {
   try {
     const result = await loginOrRegisterGoogleUser({ ...profile, company: body.company, document: body.document })
     const user = result.user || result
+    if (await requiresMfa(user)) {
+      const challenge = await createMfaChallenge(user.id, user.tokenVersion)
+      return sendJson(res, 202, { mfaRequired: true, challengeToken: challenge.token })
+    }
     const deletionCancelled = await cancelTenantDeletionOnLogin(user, req)
     const session = await createSession(user, undefined, sessionMetadata(req))
     return sendAuth(res, 200, user, session, { deletionCancelled, requiresCompanyProfile: Boolean(result.requiresCompanyProfile) })
@@ -103,7 +121,7 @@ export const handleGoogleLogin = async (req, res) => {
 export const handleMfaSetup = async (req, res) => {
   const user = await getAuthUser(req)
   if (!user) return sendJson(res, 401, { error: 'Sessao invalida ou expirada' })
-  if (!['owner', 'platform_super_admin'].includes(String(user.role || user.platformRole || ''))) return sendJson(res, 403, { error: 'MFA disponivel apenas para perfis privilegiados.' })
+  if (!isMfaPrivileged(user)) return sendJson(res, 403, { error: 'MFA disponivel apenas para perfis privilegiados.' })
   const setup = createMfaSetup(user.email)
   return sendJson(res, 200, { secret: setup.secret, otpauthUri: otpauthUri(setup.secret, setup.email) })
 }
@@ -111,13 +129,26 @@ export const handleMfaSetup = async (req, res) => {
 export const handleMfaStatus = async (req, res) => {
   const user = await getAuthUser(req)
   if (!user) return sendJson(res, 401, { error: 'Sessao invalida ou expirada' })
-  return sendJson(res, 200, { enabled: await isUserMfaEnabled(user.id) })
+  return sendJson(res, 200, { enabled: await isUserMfaEnabled(user.id), recoveryCodes: await userMfaRecoveryStatus(user) }, { 'Cache-Control': 'no-store' })
+}
+
+export const handleMfaRecoveryCodes = async (req, res) => {
+  const user = await getAuthUser(req)
+  if (!user) return sendJson(res, 401, { error: 'Sessao invalida ou expirada' })
+  if (!isMfaPrivileged(user)) return sendJson(res, 403, { error: 'MFA disponivel apenas para perfis privilegiados.' })
+  const body = await readJsonBody(req)
+  try {
+    return sendJson(res, 200, await rotateUserMfaRecoveryCodes(user, body.code), { 'Cache-Control': 'no-store' })
+  } catch (error) {
+    if (error.code === 'mfa_proof_invalid') return sendJson(res, 400, { error: 'Codigo MFA invalido.' }, { 'Cache-Control': 'no-store' })
+    throw error
+  }
 }
 
 export const handleMfaEnable = async (req, res) => {
   const user = await getAuthUser(req)
   if (!user) return sendJson(res, 401, { error: 'Sessao invalida ou expirada' })
-  if (!['owner', 'platform_super_admin'].includes(String(user.role || user.platformRole || ''))) return sendJson(res, 403, { error: 'MFA disponivel apenas para perfis privilegiados.' })
+  if (!isMfaPrivileged(user)) return sendJson(res, 403, { error: 'MFA disponivel apenas para perfis privilegiados.' })
   const body = await readJsonBody(req)
   await enableUserMfa(user.id, String(body.secret || ''), String(body.code || ''))
   return sendJson(res, 200, { status: 'enabled' })
@@ -126,21 +157,36 @@ export const handleMfaEnable = async (req, res) => {
 export const handleMfaDisable = async (req, res) => {
   const user = await getAuthUser(req)
   if (!user) return sendJson(res, 401, { error: 'Sessao invalida ou expirada' })
-  if (!['owner', 'platform_super_admin'].includes(String(user.role || user.platformRole || ''))) return sendJson(res, 403, { error: 'MFA disponivel apenas para perfis privilegiados.' })
+  if (!isMfaPrivileged(user)) return sendJson(res, 403, { error: 'MFA disponivel apenas para perfis privilegiados.' })
   const body = await readJsonBody(req)
-  if (!await verifyUserCurrentPassword(user.id, body.currentPassword)) return sendJson(res, 400, { error: 'Senha atual invalida.' })
-  await disableUserMfa(user.id)
+  try { await disableUserMfa(user.id, body) }
+  catch (error) {
+    if (error.code === 'mfa_proof_invalid') return sendJson(res, 400, { error: 'Confirme sua identidade com a senha, o codigo MFA atual ou um codigo de recuperacao.' })
+    throw error
+  }
   return sendJson(res, 200, { status: 'disabled' })
 }
 
 export const handleMfaLogin = async (req, res) => {
   const body = await readJsonBody(req)
-  const userId = await consumeMfaChallenge(body.challengeToken)
-  if (!await verifyUserMfa(userId, body.code)) return sendJson(res, 400, { error: 'Codigo MFA invalido.' })
-  const user = await findActiveUserById(userId)
-  if (!user) return sendJson(res, 400, { error: 'Sessao MFA invalida.' })
-  const session = await createSession(user, undefined, sessionMetadata(req))
-  return sendAuth(res, 200, user, session)
+  try {
+    const result = await completeMfaLogin(body, async (user, client) => {
+      // In-memory mode has no transaction: run cancellation before creation.
+      if (!client) {
+        const deletionCancelled = await cancelTenantDeletionOnLogin(user, req)
+        return { user, session: await createSession(user, undefined, sessionMetadata(req)), deletionCancelled }
+      }
+      const session = await createSession(user, undefined, sessionMetadata(req), client)
+      const deletionCancelled = await cancelTenantDeletionOnLogin(session.user || user, req, client)
+      return { user, session, deletionCancelled }
+    })
+    if (result.invalidProof) return sendJson(res, 400, { error: 'Codigo MFA invalido.' })
+    const { user, session, deletionCancelled } = result
+    return sendAuth(res, 200, user, session, { deletionCancelled, ...(body.recoveryCode ? { recoveryCodeUsed: true } : {}), ...(body.resetMfa ? { mfaReset: true } : {}) })
+  } catch (error) {
+    if (error.code === 'mfa_proof_invalid') return sendJson(res, 400, { error: 'Codigo MFA invalido.' })
+    throw error
+  }
 }
 
 export const handleEmailVerification = async (req, res) => {
@@ -150,12 +196,25 @@ export const handleEmailVerification = async (req, res) => {
   return sendJson(res, 200, { status: 'verified' })
 }
 
+export const handleEmailVerificationResend = async (req, res) => {
+  const body = await readJsonBody(req)
+  if (isEmailDeliveryConfigured()) {
+    const user = await findActiveUserByEmail(body.email)
+    if (user) await sendEmailVerification(user.id)
+  }
+  return sendJson(res, 202, { message: 'Se houver um cadastro pendente para este e-mail, voce recebera as instrucoes de confirmacao.' })
+}
+
 export const handlePasswordResetRequest = async (req, res) => {
   const body = await readJsonBody(req)
   const user = await findActiveUserByEmail(body.email)
   if (user && isEmailDeliveryConfigured()) {
     const { token } = await createAuthEmailToken(user.id, 'reset_password')
-    await sendAuthEmail({ email: user.email, subject: 'Redefinicao de senha do Filamind', text: `Redefina sua senha em ate 15 minutos: ${env.appPublicUrl}/redefinir-senha?token=${encodeURIComponent(token)}` })
+    try {
+      await sendAuthEmail({ email: user.email, subject: 'Redefinicao de senha do Filamind', text: `Redefina sua senha em ate 15 minutos: ${env.appPublicUrl}/redefinir-senha?token=${encodeURIComponent(token)}` })
+    } catch {
+      console.warn('Falha ao enviar e-mail de recuperacao de senha.')
+    }
   }
   return sendJson(res, 202, { message: 'Se o e-mail estiver cadastrado, voce recebera as instrucoes.' })
 }

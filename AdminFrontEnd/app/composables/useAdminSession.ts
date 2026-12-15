@@ -1,4 +1,5 @@
 type AdminUser = { id: string; name: string; email: string; role: string; platformRole?: string }
+type AdminLoginResponse = { accessToken?: string; user?: AdminUser; mfaRequired?: boolean; challengeToken?: string; mfaReset?: boolean }
 
 export const useAdminSession = () => {
   const config = useRuntimeConfig()
@@ -20,11 +21,28 @@ export const useAdminSession = () => {
       user.value = session.user
     } catch { clear() }
   }
-  const login = async (email: string, password: string) => {
-    const session = await $fetch<{ accessToken: string; user: AdminUser }>(`${apiBase}/api/auth/login`, { method: 'POST', body: { email, password }, credentials: 'include' })
+  const completeSession = async (session: AdminLoginResponse) => {
+    if (!session.accessToken || !session.user) throw new Error('Sessao administrativa invalida.')
     token.value = session.accessToken
     user.value = session.user
     await $fetch(`${apiBase}/api/platform-admin/overview`, { headers: headers.value }).catch((error) => { clear(); throw error })
+  }
+  const login = async (email: string, password: string) => {
+    const session = await $fetch<AdminLoginResponse>(`${apiBase}/api/auth/login`, { method: 'POST', body: { email, password }, credentials: 'include' })
+    if (session.mfaRequired) return { mfaRequired: true, challengeToken: session.challengeToken || '' }
+    await completeSession(session)
+    return { mfaRequired: false, challengeToken: '' }
+  }
+  const completeMfaLogin = async (challengeToken: string, code: string, recoveryCode = '', resetMfa = false) => {
+    const body = recoveryCode ? { challengeToken, recoveryCode, ...(resetMfa ? { resetMfa: true } : {}) } : { challengeToken, code }
+    const session = await $fetch<AdminLoginResponse>(`${apiBase}/api/auth/mfa/login`, { method: 'POST', body, credentials: 'include' })
+    try { await completeSession(session) }
+    catch (error) {
+      clear()
+      if (session.mfaReset === true) return { mfaReset: true, adminAuthorized: false }
+      throw error
+    }
+    return { user: session.user, mfaReset: session.mfaReset === true, adminAuthorized: true }
   }
   const logout = async () => {
     try { await $fetch(`${apiBase}/api/auth/logout`, { method: 'POST', credentials: 'include' }) }
@@ -46,5 +64,5 @@ export const useAdminSession = () => {
     link.click()
     URL.revokeObjectURL(url)
   }
-  return { token, user, headers, restore, login, logout, clear, request, download }
+  return { token, user, headers, restore, login, completeMfaLogin, logout, clear, request, download }
 }

@@ -92,7 +92,7 @@ export const subscriptionFeatureForRequest = ({ method, pathname }) => {
   if (method === 'GET') return null
   return [
     { feature: 'coreOperations', paths: ['/api/products', '/api/orders', '/api/clients', '/api/filaments', '/api/expenses', '/api/goals'] },
-    { feature: 'marketplaces', paths: ['/api/marketplaces', '/api/marketplace-integrations'] },
+    { feature: 'marketplaces', paths: ['/api/marketplaces', '/api/marketplace-integrations', '/api/marketplace-orders'] },
     { feature: 'manualPrinters', paths: ['/api/printers'] },
     { feature: 'team', paths: ['/api/members'] }
   ].find((item) => item.paths.some((path) => pathname.startsWith(path)))?.feature || null
@@ -146,11 +146,16 @@ export const assertTenantRequestEntitlement = async ({ tenantId, method, pathnam
   return entitlement
 }
 
-export const assertTenantResourceLimit = async (client, tenantId, resource, { includePendingInvitations = false, actor = null } = {}) => {
+export const lockTenantResourceLimit = (client, tenantId, resource) =>
+  client.query('select pg_advisory_xact_lock(hashtextextended($1, 0))', [`subscription-limit:${tenantId}:${resource}`])
+
+export const assertTenantResourceLimit = async (client, tenantId, resource, { includePendingInvitations = false, actor = null, orderDate = null } = {}) => {
   if (isPlatformDeveloper(actor)) return
   const config = resourceLimits[resource]
   if (!config || !hasDatabase) return
 
+  // Chamadores que gravam na mesma transacao mantem a ultima vaga exclusiva ate o commit.
+  await lockTenantResourceLimit(client, tenantId, resource)
   const entitlement = await resolveTenantEntitlement(tenantId, client)
   const limit = numberLimit(entitlement.limits[resource])
   if (!limit) return
@@ -161,8 +166,10 @@ export const assertTenantResourceLimit = async (client, tenantId, resource, { in
            (select count(*) from users where tenant_id = $1 and status = 'active') +
            (select count(*) from tenant_invitations where tenant_id = $1 and accepted_at is null and revoked_at is null and expires_at > now())
          )::int as count`
-      : `select count(*)::int as count from ${config.table} where tenant_id = $1 and ${config.where}`,
-    [tenantId]
+      : resource === 'ordersMonthly' && orderDate
+        ? `select count(*)::int as count from orders where tenant_id = $1 and order_date >= date_trunc('month', $2::date) and order_date < date_trunc('month', $2::date) + interval '1 month'`
+        : `select count(*)::int as count from ${config.table} where tenant_id = $1 and ${config.where}`,
+    resource === 'ordersMonthly' && orderDate ? [tenantId, orderDate] : [tenantId]
   )
   if (Number(result.rows[0]?.count || 0) >= limit) {
     throw new Error(`O plano atual permite no maximo ${limit} ${resource}.`)

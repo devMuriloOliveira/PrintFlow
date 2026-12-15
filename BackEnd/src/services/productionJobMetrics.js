@@ -14,6 +14,13 @@ const finiteNonNegative = (value) => {
 }
 
 export const normalizeAgentMetrics = (payload = {}) => {
+  const command = {}
+  if (Object.hasOwn(payload, 'commandId')) {
+    if (typeof payload.commandId !== 'string' || !/^[1-9]\d{0,18}$/.test(payload.commandId) || BigInt(payload.commandId) > 9223372036854775807n) {
+      throw new Error('commandId deve ser um identificador bigint positivo em texto.')
+    }
+    command.commandId = payload.commandId
+  }
   const metric = (value, max) => {
     const normalized = finiteNonNegative(value)
     return normalized == null || normalized > max ? null : normalized
@@ -21,6 +28,7 @@ export const normalizeAgentMetrics = (payload = {}) => {
   const status = String(payload.status || 'completed').trim().toLowerCase()
   if (!['completed', 'failed', 'cancelled'].includes(status)) throw new Error('Status de Production Job invalido.')
   return {
+    ...command,
     status,
     idempotencyKey: String(payload.idempotencyKey || '').trim().slice(0, 160),
     attemptNo: Number.isInteger(Number(payload.attemptNo)) && Number(payload.attemptNo) > 0 ? Number(payload.attemptNo) : 1,
@@ -106,8 +114,17 @@ const applyCompletionEffects = async ({ client, tenantId, printJobId, metrics })
 export const recordProductionJobMetrics = async ({ client, tenantId, agentId, printJobId, payload, applyEffects = true }) => {
   const metrics = normalizeAgentMetrics(payload)
   if (!metrics.idempotencyKey) throw new Error('idempotencyKey obrigatoria.')
+  // Both legacy Agents emitted this exact key. Derive from the raw string so
+  // trimming/truncation cannot turn another key into a command identity.
+  const legacyKey = typeof payload.idempotencyKey === 'string'
+    ? /^agent-([1-9]\d{0,18})-completion$/.exec(payload.idempotencyKey)
+    : null
+  const legacyCommandId = legacyKey && legacyKey[0] === payload.idempotencyKey && BigInt(legacyKey[1]) <= 9223372036854775807n
+    ? legacyKey[1]
+    : null
+  const commandId = metrics.commandId ?? legacyCommandId
   const jobResult = await client.query(
-    `select j.id, j.status
+    `select j.id, j.status, j.agent_printer_id
        from print_jobs j
        join agent_printers ap on ap.id = j.agent_printer_id and ap.tenant_id = j.tenant_id
       where j.tenant_id = $1 and j.id = $2 and ap.agent_id = $3
@@ -118,36 +135,83 @@ export const recordProductionJobMetrics = async ({ client, tenantId, agentId, pr
   const currentJobStatus = String(jobResult.rows[0].status || '').toLowerCase()
   const jobAlreadyTerminal = ['completed', 'cancelled', 'failed'].includes(currentJobStatus)
 
-  const existing = await client.query(
-    `select id, print_job_id, attempt_no, status, result
-       from print_job_attempts
-      where tenant_id = $1 and idempotency_key = $2
-      limit 1`,
-    [tenantId, metrics.idempotencyKey]
-  )
-  if (existing.rowCount) {
-    const row = existing.rows[0]
-    if (String(row.print_job_id) !== String(printJobId) || Number(row.attempt_no) !== metrics.attemptNo) {
-      const conflict = new Error('idempotencyKey ja foi usada por outra tentativa.')
-      conflict.statusCode = 409
-      throw conflict
-    }
-    return { idempotent: true, attempt: row }
-  }
-
   const resultPayload = {
     actualPrintSeconds: metrics.actualPrintSeconds,
     actualFilamentGrams: metrics.actualFilamentGrams,
     actualFilamentMillimeters: metrics.actualFilamentMillimeters
   }
+  const conflict = (message) => Object.assign(new Error(message), { statusCode: 409 })
+  const findExisting = () => client.query(
+    `select id, print_job_id, agent_command_id, attempt_no, idempotency_key, status, result
+       from print_job_attempts
+      where tenant_id = $1
+        and (idempotency_key = $2 or (print_job_id = $3 and
+          (attempt_no = $4 or ($5::bigint is not null and agent_command_id = $5::bigint))))
+      order by id desc`,
+    [tenantId, metrics.idempotencyKey, printJobId, metrics.attemptNo, commandId]
+  )
+  const replayExisting = (existing) => {
+    if (!existing.rowCount) return null
+    for (const row of existing.rows) {
+      // Historical unlinked rows may only replay their own key. Never assign
+      // them a command retroactively, even when that key encodes one.
+      const sameCommand = row.agent_command_id == null
+        ? !metrics.commandId && row.idempotency_key === metrics.idempotencyKey
+        : String(row.agent_command_id) === commandId
+      if (String(row.print_job_id) !== String(printJobId) || Number(row.attempt_no) !== metrics.attemptNo ||
+          !sameCommand ||
+          row.status !== metrics.status || Object.entries(resultPayload).some(([key, value]) => finiteNonNegative(row.result?.[key]) !== value)) {
+        throw conflict('Chave ou tentativa ja registrada com comando ou metricas diferentes.')
+      }
+    }
+    return { idempotent: true, attempt: existing.rows[0] }
+  }
+  // A persisted replay is read-only even when a newer command superseded it.
+  const replay = replayExisting(await findExisting())
+  if (replay) return replay
+
+  if (jobAlreadyTerminal) throw conflict('Production Job ja encerrado; novas metricas nao podem substituir a conclusao.')
+  if (!commandId || legacyCommandId && metrics.commandId && legacyCommandId !== metrics.commandId ||
+      typeof payload.idempotencyKey !== 'string' || payload.idempotencyKey.length > 160) {
+    throw conflict('Metricas sem identidade de comando verificavel ou com chave ambigua.')
+  }
+  {
+    // Start creation locks the job before inserting its command. Read under
+    // that same job lock, without locking commands (watchdog locks them first).
+    // Select across agents so an old owner cannot hide a newer start command.
+    const latestResult = await client.query(
+      `select id, agent_id, payload, status, started_at
+         from agent_commands
+        where tenant_id = $1 and command = 'start_print'
+          and coalesce(nullif(payload->>'printJobId', ''), payload->'job'->>'id') = $2::text
+        order by id desc
+        limit 1`,
+      [tenantId, printJobId]
+    )
+    const latest = latestResult.rows[0]
+    if (!latest || String(latest.id) !== commandId || String(latest.agent_id) !== String(agentId) ||
+        String(latest.payload?.agentPrinterId || '') !== String(jobResult.rows[0].agent_printer_id) ||
+        !['running', 'completed', 'failed'].includes(latest.status) || latest.status === 'failed' && !latest.started_at) {
+      throw conflict('Comando de inicio nao corresponde a tentativa vigente deste Agent e impressora.')
+    }
+  }
+
   const attempt = await client.query(
     `insert into print_job_attempts (
        tenant_id, print_job_id, agent_command_id, attempt_no, idempotency_key,
        status, result, completed_at, updated_at
-     ) values ($1, $2, null, $3, $4, $5, $6::jsonb, now(), now())
-     returning id, print_job_id, attempt_no, status, result`,
-    [tenantId, printJobId, metrics.attemptNo, metrics.idempotencyKey, metrics.status, JSON.stringify(resultPayload)]
+     ) values ($1, $2, $7::bigint, $3, $4, $5, $6::jsonb, now(), now())
+     on conflict do nothing
+     returning id, print_job_id, agent_command_id, attempt_no, status, result`,
+    [tenantId, printJobId, metrics.attemptNo, metrics.idempotencyKey, metrics.status, JSON.stringify(resultPayload), commandId]
   )
+  // A different job can race for the same tenant-scoped key. ON CONFLICT
+  // keeps the transaction usable so we can return a deterministic conflict.
+  if (!attempt.rowCount) {
+    const concurrentReplay = replayExisting(await findExisting())
+    if (concurrentReplay) return concurrentReplay
+    throw conflict('Chave ou tentativa ja registrada por outra requisicao.')
+  }
   await client.query(
     `update print_jobs
         set status = $3,

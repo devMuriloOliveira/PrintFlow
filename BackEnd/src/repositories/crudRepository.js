@@ -4,7 +4,7 @@ import { listResource } from './appDataRepository.js'
 import { blindIndex, encryptField } from '../security/crypto.js'
 import { writeAuditEvent } from '../services/operationalEvents.js'
 import { recordFinancialSnapshot } from './financialHistoryRepository.js'
-import { assertTenantResourceLimit } from '../services/subscriptionEntitlements.js'
+import { assertTenantResourceLimit, lockTenantResourceLimit } from '../services/subscriptionEntitlements.js'
 import { createSalesFulfillmentPlan } from '../services/salesFulfillment.js'
 import { buildExpenseInstallments } from './expensesRepository.js'
 
@@ -329,8 +329,14 @@ const writePatch = async (client, tenantId, resource, item, id = null, actor = n
   const values = config.patch(item)
   const relatedCreated = []
   if (resource === 'orders') {
-    const existingOrder = await client.query('select id from orders where tenant_id = $1 and external_id = $2 limit 1', [tenantId, values.external_id])
-    if (!existingOrder.rowCount) await assertTenantResourceLimit(client, tenantId, 'ordersMonthly', { actor })
+    const orderDate = String(values.order_date || '')
+    const parsedDate = new Date(`${orderDate}T00:00:00.000Z`)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(orderDate) || Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== orderDate) throw new Error('Informe uma data valida para a venda.')
+    await lockTenantResourceLimit(client, tenantId, 'ordersMonthly')
+    const existingOrder = id
+      ? await client.query("select id, to_char(order_date, 'YYYY-MM') = to_char($3::date, 'YYYY-MM') as same_month from orders where tenant_id = $1 and id = $2 limit 1 for update", [tenantId, id, orderDate])
+      : await client.query("select id, to_char(order_date, 'YYYY-MM') = to_char($3::date, 'YYYY-MM') as same_month from orders where tenant_id = $1 and external_id = $2 limit 1 for update", [tenantId, values.external_id, orderDate])
+    if (!existingOrder.rows[0]?.same_month) await assertTenantResourceLimit(client, tenantId, 'ordersMonthly', { actor, orderDate })
     let clientReference = null
     if (item.clientId) {
       const selectedClient = await client.query('select id from clients where tenant_id = $1 and id = $2 limit 1', [tenantId, idOrNull(item.clientId)])

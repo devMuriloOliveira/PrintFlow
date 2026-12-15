@@ -16,6 +16,7 @@ test('tipos operacionais conhecidos abrem a área apropriada', () => {
     ['print.started', '/impressoras'], ['print.start_timeout', '/impressoras'],
     ['agent.offline', '/impressoras'], ['agent.command_failed', '/impressoras'],
     ['production.printer_missing', '/produtos'],
+    ['production.invalid_batch_size', '/produtos'],
     ['marketplace.sync_failed', '/marketplaces'], ['marketplace.product_link_missing', '/marketplaces'],
     ['marketplace.sale_received', '/marketplaces?secao=pedidos'],
     ['order.embalando', '/vendas'], ['order.entregue', '/vendas'],

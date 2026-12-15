@@ -123,6 +123,26 @@ test('Agent e bloqueado pelo resolvedor central, independentemente da rota do fr
   assert.equal(subscriptionFeatureForRequest({ method: 'POST', pathname: '/api/orders' }), 'coreOperations')
 })
 
+test('resumo de relatorio nao exige PRO, exportacao exige recurso avancado', () => {
+  assert.equal(subscriptionFeatureForRequest({ method: 'GET', pathname: '/api/reports/summary' }), null)
+  assert.equal(subscriptionFeatureForRequest({ method: 'GET', pathname: '/api/reports/financial-export' }), 'advancedReports')
+  const free = entitlementFromSubscription({ status: 'active', plan_code: 'free', features: { advancedReports: false } })
+  const pro = entitlementFromSubscription({ status: 'active', plan_code: 'starter', features: { advancedReports: true } })
+  assert.equal(supportsSubscriptionFeature(free, 'advancedReports'), false)
+  assert.equal(supportsSubscriptionFeature(pro, 'advancedReports'), true)
+})
+
+test('vinculo de produto a venda de marketplace exige recurso PRO', () => {
+  const feature = subscriptionFeatureForRequest({ method: 'POST', pathname: '/api/marketplace-orders/123/link-product' })
+  const free = entitlementFromSubscription({ status: 'active', plan_code: 'free', features: { marketplaces: false } })
+  const pro = entitlementFromSubscription({ status: 'active', plan_code: 'starter', features: { marketplaces: true } })
+
+  assert.equal(feature, 'marketplaces')
+  assert.equal(supportsSubscriptionFeature(free, feature), false)
+  assert.equal(supportsSubscriptionFeature(pro, feature), true)
+  assert.equal(subscriptionFeatureForRequest({ method: 'GET', pathname: '/api/marketplace-orders' }), null)
+})
+
 test('somente administrador da lista configurada recebe acesso individual', async () => {
   assert.equal(isPlatformDeveloper({ platformRole: 'platform_super_admin', email: 'developer@example.com' }), true)
   assert.equal(isPlatformDeveloper({ platformRole: 'platform_super_admin', email: 'outro@example.com' }), false)

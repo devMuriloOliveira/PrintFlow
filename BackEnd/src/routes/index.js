@@ -20,6 +20,7 @@ import {
   handleRefresh,
   handleRegister,
   handleEmailVerification,
+  handleEmailVerificationResend,
   handlePasswordResetRequest,
   handlePasswordResetConfirm,
   handleMfaSetup,
@@ -27,6 +28,7 @@ import {
   handleMfaEnable,
   handleMfaDisable,
   handleMfaLogin,
+  handleMfaRecoveryCodes,
   getAuthUser
 } from './auth.js'
 
@@ -177,7 +179,8 @@ import {
   handlePrintJobMovePrinter,
   handlePrintJobReorder,
   handlePrintJobRetry,
-  handlePrintJobStartManual
+  handlePrintJobStartManual,
+  handlePrintJobStartReconciliationContext
 } from './printJobs.js'
 
 import {
@@ -407,6 +410,7 @@ export const handleRequest =
       if (req.method === 'POST' && url.pathname === '/api/auth/google') return await handleGoogleLogin(req, res)
 
       if (req.method === 'POST' && url.pathname === '/api/auth/verify-email') return await handleEmailVerification(req, res)
+      if (req.method === 'POST' && url.pathname === '/api/auth/verify-email/resend') return await handleEmailVerificationResend(req, res)
       if (req.method === 'POST' && url.pathname === '/api/auth/password-reset/request') return await handlePasswordResetRequest(req, res)
       if (req.method === 'POST' && url.pathname === '/api/auth/password-reset/confirm') return await handlePasswordResetConfirm(req, res)
       if (req.method === 'POST' && url.pathname === '/api/auth/change-password/request-code') return await handlePasswordChangeCodeRequest(req, res)
@@ -416,6 +420,7 @@ export const handleRequest =
       if (req.method === 'GET' && url.pathname === '/api/auth/mfa/status') return await handleMfaStatus(req, res)
       if (req.method === 'POST' && url.pathname === '/api/auth/mfa/enable') return await handleMfaEnable(req, res)
       if (req.method === 'POST' && url.pathname === '/api/auth/mfa/disable') return await handleMfaDisable(req, res)
+      if (req.method === 'POST' && url.pathname === '/api/auth/mfa/recovery-codes') return await handleMfaRecoveryCodes(req, res)
 
       if (req.method === 'POST' && url.pathname === '/api/auth/tenant-deletion-request') {
         return await handleTenantDeletionRequest(req, res)
@@ -1404,6 +1409,11 @@ export const handleRequest =
       // ==================================================
       // FILA DE IMPRESSAO
       // ==================================================
+
+      const printJobReconciliationContextMatch = url.pathname.match(/^\/api\/print-jobs\/([^/]+)\/reconcile-start$/)
+      if (req.method === 'GET' && printJobReconciliationContextMatch) {
+        return await handlePrintJobStartReconciliationContext(req, res, printJobReconciliationContextMatch[1])
+      }
 
       if (
         req.method ===

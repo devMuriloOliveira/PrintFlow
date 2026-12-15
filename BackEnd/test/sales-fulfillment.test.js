@@ -69,6 +69,43 @@ test('receita com varias pecas cria uma execucao fisica por lote e preserva exce
   assert.match(jobs[2].params[10], /Execucao 3\/3/)
 })
 
+test('venda preserva rendimento declarado acima de mil sem dividir um arquivo em lotes falsos', async () => {
+  const calls = []
+  const client = { async query(sql, params = []) {
+    calls.push({ sql, params })
+    if (sql.includes('from sales_fulfillment_plans')) return { rowCount: 0, rows: [] }
+    if (sql.includes('from products p')) return { rowCount: 1, rows: [{ id: 4, name: 'Kit', printer_id: 2, quantity: 0, reserved_quantity: 0, cost_breakdown: { unitsPerRun: 1200 } }] }
+    if (sql.includes('insert into sales_fulfillment_plans')) return { rowCount: 1, rows: [{ id: 9, reserved_quantity: 0, production_quantity: 1200, status: 'partial_production' }] }
+    if (sql.includes('max(priority)')) return { rowCount: 1, rows: [{ next_priority: 1 }] }
+    if (sql.includes('insert into print_jobs')) return { rowCount: 1, rows: [{ id: 41 }] }
+    if (sql.includes('from print_job_material_reservations')) return { rowCount: 0, rows: [] }
+    if (sql.includes('from products where')) return { rowCount: 1, rows: [{ filament_id: null, weight: 0, cost_breakdown: {} }] }
+    throw new Error(`SQL inesperado: ${sql}`)
+  } }
+  const result = await createSalesFulfillmentPlan({ client, tenantId: 'tenant-a', sourceType: 'order', sourceId: 10, productId: 4, requestedQuantity: 1200 })
+  assert.equal(result.unitsPerRun, 1200)
+  assert.equal(result.runsRequired, 1)
+  assert.deepEqual(calls.filter(call => call.sql.includes('insert into print_jobs')).map(call => call.params[7]), [1200])
+})
+
+test('rendimento fora do inteiro do banco deixa pedido sem plano e sem movimentar estoque ou criar jobs', async () => {
+  for (const sourceType of ['order', 'tracked_sale']) {
+    const calls = []
+    const client = { async query(sql, params = []) {
+      calls.push({ sql, params })
+      if (/^(savepoint|release savepoint|rollback to savepoint)/i.test(sql.trim())) return { rowCount: 0, rows: [] }
+      if (sql.includes('from sales_fulfillment_plans')) return { rowCount: 0, rows: [] }
+      if (sql.includes('from products p')) return { rowCount: 1, rows: [{ id: 4, name: 'Kit', printer_id: 2, quantity: 2, reserved_quantity: 0, cost_breakdown: { unitsPerRun: 2147483648 } }] }
+      if (sql.includes('insert into operational_notifications')) return { rowCount: 1, rows: [{ id: 1 }] }
+      throw new Error(`SQL inesperado: ${sql}`)
+    } }
+    const result = await createSalesFulfillmentPlan({ client, tenantId: 'tenant-a', sourceType, sourceId: 10, productId: 4, requestedQuantity: 5 })
+    assert.equal(result.exception, 'invalid_batch_size')
+    assert.equal(result.plan, null)
+    assert.equal(calls.some(call => /insert into (product_inventory|sales_fulfillment_plans|print_jobs)/.test(call.sql)), false)
+  }
+})
+
 test('cancelamento da venda vinculada libera a reserva sem cruzar tenant', async () => {
   const calls = []
   const client = { async query(sql, params = []) {

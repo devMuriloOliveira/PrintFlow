@@ -54,6 +54,10 @@ docs/PRINTFLOW_AGENT_FASE_0_AUDITORIA.md
 # Dados operacionais locais que nao fazem parte do codigo-fonte.
 /BackEnd/backups/
 
+# Artefatos temporarios e configuracao local do editor.
+/.tmp-*/
+/.vscode/
+
 # Configuracao local do Codex; nao publicar no repositorio.
 /AGENTS.md
 /.codex/

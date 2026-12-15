@@ -21,7 +21,22 @@ const mfaLoading = ref(false)
 const mfaSetup = ref<{ secret: string; otpauthUri: string } | null>(null)
 const mfaCode = ref('')
 const mfaDisablePassword = ref('')
+const mfaDisableCode = ref('')
+const mfaDisableRecoveryCode = ref('')
 const mfaEnabled = ref(false)
+const mfaRecoveryStatus = ref<{ remaining: number; expiresAt: string | null }>({ remaining: 0, expiresAt: null })
+const mfaRecoveryCodes = ref<string[]>([])
+const mfaRecoveryCode = ref('')
+const mfaRecoveryHeading = ref<HTMLElement | null>(null)
+let mfaRecoveryRequestVersion = 0
+const clearMfaSecrets = () => {
+  mfaRecoveryRequestVersion++
+  mfaRecoveryCodes.value = []
+  mfaRecoveryCode.value = ''
+  mfaDisablePassword.value = ''; mfaDisableCode.value = ''; mfaDisableRecoveryCode.value = ''
+  mfaSetup.value = null; mfaCode.value = ''
+}
+onBeforeUnmount(clearMfaSecrets)
 const deletingTenant = ref(false)
 const savingSettings = ref(false)
 const companyLookupLoading = ref(false)
@@ -148,7 +163,7 @@ const memberHasChanges = (member: { userId: string; role: string; status: string
 }
 const memberInitials = (name: string) => String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0] || '').join('').toUpperCase()
 const formatMemberDate = (value?: string) => value ? new Date(value).toLocaleDateString('pt-BR') : 'Não registrado'
-const isPrivileged = computed(() => ['owner', 'platform_super_admin'].includes(String(auth.user.value?.role || auth.user.value?.platformRole || '')))
+const isPrivileged = computed(() => auth.user.value?.role === 'owner' || auth.user.value?.platformRole === 'platform_super_admin')
 const currentSessionId = computed(() => {
   try {
     const payload = String(auth.token.value || '').split('.')[1]
@@ -545,10 +560,33 @@ const confirmMfaSetup = async () => {
   try { await auth.enableMfa(mfaSetup.value.secret, mfaCode.value); mfaEnabled.value = true; mfaSetup.value = null; mfaCode.value = ''; notify('MFA ativado para este perfil.') } catch (error: any) { notify(error?.data?.error || 'Codigo MFA invalido.') } finally { mfaLoading.value = false }
 }
 const turnOffMfa = async () => {
-  if (!mfaDisablePassword.value) return notify('Informe sua senha atual para desativar o MFA.')
+  if (mfaLoading.value) return
+  if (!mfaDisablePassword.value && !mfaDisableCode.value.trim() && !mfaDisableRecoveryCode.value.trim()) return notify('Informe sua senha atual, o código do autenticador ou um código de recuperação não utilizado.')
   if (!window.confirm('Desativar a verificação em duas etapas reduzirá a proteção desta conta. Deseja continuar?')) return
   mfaLoading.value = true
-  try { await auth.disableMfa(mfaDisablePassword.value); mfaEnabled.value = false; mfaDisablePassword.value = ''; notify('MFA desativado.') } catch (error: any) { notify(error?.data?.error || 'Nao foi possivel desativar o MFA.') } finally { mfaLoading.value = false }
+  try { await auth.disableMfa(mfaDisablePassword.value, mfaDisableCode.value, mfaDisableRecoveryCode.value); mfaEnabled.value = false; clearMfaSecrets(); mfaRecoveryStatus.value = { remaining: 0, expiresAt: null }; notify('MFA desativado. Configure um novo autenticador para voltar a proteger a conta.') } catch (error: any) { notify(error?.data?.error || 'Nao foi possivel desativar o MFA.') } finally { mfaLoading.value = false }
+}
+const generateMfaRecoveryCodes = async () => {
+  if (mfaLoading.value) return
+  if (!mfaRecoveryCode.value.trim()) return notify('Confirme com o código atual do aplicativo autenticador.')
+  if (mfaRecoveryStatus.value.expiresAt && !window.confirm('Gerar novos códigos invalida imediatamente todos os códigos de recuperação anteriores. Deseja continuar?')) return
+  const requestVersion = ++mfaRecoveryRequestVersion
+  mfaRecoveryCodes.value = []
+  mfaLoading.value = true
+  try {
+    const result = await auth.generateMfaRecoveryCodes(mfaRecoveryCode.value)
+    mfaRecoveryStatus.value = { remaining: result.remaining, expiresAt: result.expiresAt }
+    if (requestVersion !== mfaRecoveryRequestVersion || active.value !== 'Seguranca') return
+    mfaRecoveryCodes.value = result.codes
+    mfaRecoveryCode.value = ''
+    await nextTick()
+    mfaRecoveryHeading.value?.focus()
+  } catch (error: any) { notify(error?.data?.error || 'Não foi possível gerar os códigos de recuperação.') }
+  finally { mfaRecoveryCode.value = ''; mfaLoading.value = false }
+}
+const hideMfaRecoveryCodes = () => {
+  if (!window.confirm('Você guardou os códigos em um local seguro? Eles não poderão ser exibidos novamente.')) return
+  mfaRecoveryCodes.value = []
 }
 const copyMfaSecret = async () => {
   if (!mfaSetup.value?.secret) return
@@ -631,12 +669,13 @@ watch(active, (tab) => {
   if (tab === 'Usuarios e Permissoes' && canManageMembers.value) void loadSectionOnce('members', loadMembers)
   if (tab === 'Seguranca') {
     void loadSectionOnce('sessions', loadSessions)
-    if (isPrivileged.value) void loadSectionOnce('mfa-status', async () => { mfaEnabled.value = (await auth.mfaStatus()).enabled })
+    if (isPrivileged.value) void loadSectionOnce('mfa-status', async () => { const status = await auth.mfaStatus(); mfaEnabled.value = status.enabled; mfaRecoveryStatus.value = status.recoveryCodes || { remaining: 0, expiresAt: null } })
   }
   if (tab === 'Backup e Dados' && canExportCompanyData.value) void loadSectionOnce('backup', loadBackup)
   if (tab === 'Integracoes') void loadSectionOnce('integrations', loadIntegrations)
   if (tab === 'Assinatura' && isOwner.value) void loadSectionOnce('billing', loadMercadoPagoBilling)
 }, { immediate: true })
+watch(active, (tab) => { if (tab !== 'Seguranca') clearMfaSecrets() }, { flush: 'sync' })
 watch(isOwner, (allowed) => {
   if (allowed && active.value === 'Assinatura') void loadSectionOnce('billing', loadMercadoPagoBilling, true)
 })
@@ -753,7 +792,7 @@ watch(() => supportDraft.category, (category) => {
                 <article class="billing-plan-card">
                   <div class="billing-plan-card__title"><h3>PRO mensal</h3><span class="billing-plan-card__caption">Preço de lançamento vigente. Cancele quando quiser.</span></div>
                   <div class="billing-plan-card__price"><small>R$</small>{{ currency(selectedBillingPlan.monthly || 0).replace('R$', '').trim() }}<span>/mês</span></div>
-                  <ul class="billing-plan-card__features"><li>Automação com Fila Agent e fila de impressão</li><li>Marketplaces e relatórios avançados</li><li>Equipe com até 8 pessoas</li><li>Operação sem os limites do plano FREE</li></ul>
+                  <ul class="billing-plan-card__features"><li>Automação com Fila Agent e fila de impressão</li><li>Marketplaces e exportação de relatórios</li><li>Equipe com até 8 pessoas</li><li>Operação sem os limites do plano FREE</li></ul>
                   <button class="billing-plan-card__button" type="button" :disabled="billingActionLoading || (selectedBillingPlan?.monthly || 0) <= 0" @click="startMercadoPagoCheckout">{{ billingActionLoading ? 'Atualizando...' : 'Assinar PRO' }}</button>
                 </article>
               </div>
@@ -851,8 +890,24 @@ watch(() => supportDraft.category, (category) => {
             <div class="security-panel__head"><span><UiIcon name="shield" :size="18" /></span><div><small>Segundo fator</small><h3>Aplicativo autenticador</h3><p>Além da senha, um código temporário será solicitado ao entrar nesta conta privilegiada.</p></div><span :class="mfaEnabled ? 'badge badge--green' : 'badge badge--orange'">{{ mfaEnabled ? 'Ativo' : 'Recomendado' }}</span></div>
 
             <div v-if="mfaEnabled" class="security-mfa-active">
-              <span><UiIcon name="check" :size="20" /></span><div><strong>Verificação em duas etapas ativada</strong><p>Seu aplicativo autenticador já está vinculado. Para desativar, confirme sua senha atual.</p></div>
-              <div class="security-mfa-disable"><label class="field"><span>Senha atual</span><input v-model="mfaDisablePassword" type="password" autocomplete="current-password" placeholder="Confirme para desativar"></label><button class="btn btn--danger" type="button" :disabled="mfaLoading || !mfaDisablePassword" @click="turnOffMfa">Desativar MFA</button></div>
+              <span><UiIcon name="check" :size="20" /></span><div><strong>Verificação em duas etapas ativada</strong><p>Para trocar um autenticador perdido, desative o MFA com sua senha ou com outro código de recuperação não utilizado. Depois, configure o novo aplicativo.</p></div>
+              <div class="security-mfa-disable"><label class="field"><span>Senha atual</span><input v-model="mfaDisablePassword" type="password" autocomplete="current-password" placeholder="Use um dos três métodos"></label><label class="field"><span>Código do autenticador</span><input v-model="mfaDisableCode" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="000000"></label><label class="field"><span>Código de recuperação</span><input v-model="mfaDisableRecoveryCode" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="64" placeholder="Um código ainda não usado"></label><button class="btn btn--danger" type="button" :disabled="mfaLoading || (!mfaDisablePassword && !mfaDisableCode.trim() && !mfaDisableRecoveryCode.trim())" @click="turnOffMfa">Desativar MFA</button></div>
+              <div class="security-mfa-recovery">
+                <h4>Códigos de recuperação</h4>
+                <p>Guarde estes códigos para entrar caso perca o acesso ao aplicativo autenticador. Cada código pode ser usado uma única vez e o lote tem validade de um ano.</p>
+                <p v-if="mfaRecoveryStatus.expiresAt" role="status">{{ mfaRecoveryStatus.remaining }} código(s) disponível(is). Validade: {{ formatSecurityDate(mfaRecoveryStatus.expiresAt) }}.</p>
+                <p v-else role="status">Você ainda não gerou códigos de recuperação. Se perder o autenticador sem códigos salvos, esta opção não poderá recuperar o acesso.</p>
+                <template v-if="mfaRecoveryCodes.length">
+                  <h5 ref="mfaRecoveryHeading" tabindex="-1">Guarde os códigos agora</h5>
+                  <p>Esta é a única exibição. Salve em um gerenciador de senhas ou em outro local seguro, separado do dispositivo autenticador. Não compartilhe os códigos.</p>
+                  <ul class="security-mfa-recovery__codes" aria-label="Códigos de recuperação recém-gerados"><li v-for="recoveryCode in mfaRecoveryCodes" :key="recoveryCode"><code>{{ recoveryCode }}</code></li></ul>
+                  <button class="btn" type="button" @click="hideMfaRecoveryCodes">Já guardei, ocultar códigos</button>
+                </template>
+                <template v-else>
+                  <p>Para gerar ou renovar, confirme com o código atual do aplicativo autenticador. A renovação invalida todos os códigos anteriores.</p>
+                  <div class="security-mfa-confirm"><label class="field"><span>Código do autenticador para gerar códigos</span><input v-model="mfaRecoveryCode" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="000000"></label><button class="btn" type="button" :disabled="mfaLoading || !mfaRecoveryCode.trim()" @click="generateMfaRecoveryCodes">{{ mfaLoading ? 'Aguarde...' : mfaRecoveryStatus.expiresAt ? 'Renovar códigos' : 'Gerar códigos de recuperação' }}</button></div>
+                </template>
+              </div>
             </div>
 
             <div v-else-if="mfaSetup" class="security-mfa-setup">
@@ -1124,3 +1179,19 @@ watch(() => supportDraft.category, (category) => {
 
   </div>
 </template>
+
+<style scoped>
+.security-mfa-active{grid-template-columns:auto minmax(0,1fr)}
+.security-mfa-disable{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));align-items:end}
+.security-mfa-disable .field{min-width:0}
+.security-mfa-recovery{grid-column:1/-1;min-width:0;border-top:1px solid var(--line);padding-top:16px}
+.security-mfa-recovery h4,.security-mfa-recovery h5{margin:0 0 8px;font-size:13px;color:var(--ink)}
+.security-mfa-recovery h5{margin-top:16px}
+.security-mfa-active .security-mfa-recovery p{font-size:12px;line-height:1.6;margin:8px 0 12px}
+.security-mfa-recovery__codes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:8px;margin:12px 0;padding:0;list-style:none}
+.security-mfa-recovery__codes li{min-width:0;border:1px solid var(--line);border-radius:8px;background:var(--canvas);padding:10px}
+.security-mfa-recovery__codes code{font-size:12px;overflow-wrap:anywhere;user-select:all}
+.security-mfa-recovery .security-mfa-confirm{display:flex;flex-wrap:wrap;align-items:end;gap:8px}
+.security-mfa-recovery .field{flex:1;min-width:min(100%,200px)}
+@media(max-width:780px){.security-mfa-recovery .security-mfa-confirm{flex-direction:column;align-items:stretch}.security-mfa-recovery .btn{width:100%}}
+</style>

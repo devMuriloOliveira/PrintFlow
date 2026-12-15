@@ -4,6 +4,17 @@ export default defineNuxtConfig({
   devtools: { enabled: false },
   nitro: { preset: 'static' },
   routeRules: { '/_nuxt/**': { headers: { 'cache-control': 'public, max-age=31536000, immutable' } } },
+  hooks: {
+    'build:manifest'(manifest) {
+      // CSS selects one hero format; prefetching both defeats the smaller image.
+      for (const resource of Object.values(manifest)) {
+        if (/(?:^|\/)imagemLoginEntrar\.[\w-]+\.(?:png|webp)$/.test(resource.file)) {
+          resource.prefetch = false
+          resource.preload = false
+        }
+      }
+    }
+  },
   runtimeConfig: {
     public: {
       apiBase: process.env.NUXT_PUBLIC_API_BASE || 'https://printflow-api-4y5l.onrender.com',

@@ -4,12 +4,17 @@ export const isEmailDeliveryConfigured = () => Boolean(env.resendApiKey && env.e
 
 export const sendAuthEmail = async ({ email, subject, text }) => {
   if (!isEmailDeliveryConfigured()) throw new Error('Envio de e-mails de autenticacao nao configurado.')
-  const response = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${env.resendApiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from: env.emailFrom, to: [email], subject, text })
-  })
-  if (!response.ok) throw new Error('Nao foi possivel enviar o e-mail de autenticacao.')
+  try {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${env.resendApiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: env.emailFrom, to: [email], subject, text }),
+      signal: AbortSignal.timeout(5000)
+    })
+    if (!response.ok) throw new Error('Email delivery failed')
+  } catch {
+    throw new Error('Nao foi possivel enviar o e-mail de autenticacao.')
+  }
 }
 
 export const sendInvitationEmail = async ({ email, invitationUrl, role }) => {

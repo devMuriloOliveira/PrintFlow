@@ -35,6 +35,13 @@ Toda investigação deve registrar data, versão/commit, ambiente, comando ou pr
 - Limitação: não foram coletados waterfall do navegador, logs de duração, `X-Request-Id`, plano de consulta ou métricas de Render/Neon. Portanto, nenhuma causa raiz foi confirmada e nenhuma otimização foi aplicada.
 - Próximo passo: capturar uma requisição lenta específica no Network e correlacionar rota e `X-Request-Id` com os logs sanitizados `Requisicao lenta` e `Consulta PostgreSQL lenta`.
 
+## 2026-12-09 — investigação de lentidão em várias páginas
+
+- O usuário relatou lentidão em várias páginas. A inspeção local confirmou que a rota inicial solicita configurações por `/api/app-data` e o resumo financeiro por `/api/dashboard-summary`; o resumo é renovado a cada 60 segundos enquanto visível, e as notificações a cada 30 segundos. Outras páginas solicitam conjuntos de recursos específicos.
+- `loadAppData` pode consultar até 12 recursos quando não há escopo definido. Embora use `Promise.all`, `instrumentClient` enfileira consultas do mesmo cliente PostgreSQL. A consulta do Dashboard agrega vendas, despesas e metas e também executa uma consulta operacional. Existem índices declarados para `(tenant_id, order_date)` e `(tenant_id, sold_at)`; não há plano de execução ou evidência de que sejam usados em uma requisição lenta.
+- Uma única chamada local a `GET /healthz` em `127.0.0.1:3333` retornou HTTP 200 em 0,078 s. Esse endpoint não representa o carregamento autenticado, PostgreSQL ou produção e não permite concluir a causa da lentidão. O host de automação do navegador estava indisponível; não houve waterfall, tempos das rotas afetadas, logs correlacionados ou métricas do ambiente publicado.
+- Nenhuma otimização foi aplicada. Próximo passo: medir a requisição lenta em uma página afetada, registrar rota, status, duração e `X-Request-Id` sem cookies ou tokens e correlacionar com logs e plano de consulta em ambiente autorizado. Nenhum dado de produção foi acessado ou alterado.
+
 ## 2026-11-30 — diagnóstico de atraso em Metas e páginas relacionadas
 
 - Escopo: inspeção estática do carregamento `/metas`, do CRUD genérico em `useAppData.ts` e da consulta de metas no Backend. Nenhum código funcional foi alterado; produção, dados reais e credenciais não foram acessados.

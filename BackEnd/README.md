@@ -107,8 +107,9 @@ aguardo e o link de verificacao expira em 15 minutos.
 Para habilitar o segundo fator, defina `AUTH_REQUIRE_MFA_FOR_PRIVILEGED=true`.
 Cada Owner/Superadmin deve abrir Configuracoes > Seguranca, cadastrar a chave no
 Google Authenticator, 1Password ou aplicativo equivalente e confirmar o codigo.
-Sem essa etapa o login privilegiado ficara impedido, portanto habilite a flag
-somente depois de preparar os administradores.
+O desafio e solicitado apenas aos perfis privilegiados que ja ativaram MFA;
+a flag, por si so, nao impede o login de quem ainda nao cadastrou autenticador.
+O codigo MFA vem do aplicativo autenticador, nao do Resend.
 
 ## Publicacao
 

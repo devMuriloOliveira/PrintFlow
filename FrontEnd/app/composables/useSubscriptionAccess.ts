@@ -1,7 +1,10 @@
 export const useSubscriptionAccess = () => {
   const auth = useAuth()
   const { getSubscriptionAccess } = useAppData()
-  const access = useState<Awaited<ReturnType<typeof getSubscriptionAccess>> | null>('subscription-access', () => null)
+  const storedAccess = useState<Awaited<ReturnType<typeof getSubscriptionAccess>> | null>('subscription-access', () => null)
+  const accessOwner = useState('subscription-access-owner', () => '')
+  const identity = () => auth.user.value ? JSON.stringify([auth.user.value.tenantId, auth.user.value.id]) : ''
+  const access = computed(() => identity() && accessOwner.value === identity() ? storedAccess.value : null)
   const loading = useState('subscription-access-loading', () => false)
   const loaded = useState('subscription-access-loaded', () => false)
   const error = useState<string | null>('subscription-access-error', () => null)
@@ -13,9 +16,10 @@ export const useSubscriptionAccess = () => {
   }
 
   const load = async (force = false) => {
-    if (force) loaded.value = false
+    const owner = identity()
+    if (!owner) return
     if (loading.value) {
-      if (!force) return
+      if (!force && accessOwner.value === owner) return
       await new Promise<void>((resolve) => {
         const stop = watch(loading, (active) => {
           if (!active) {
@@ -26,16 +30,21 @@ export const useSubscriptionAccess = () => {
       })
       return load(true)
     }
-    if (loaded.value || !auth.user.value) return
+    if (accessOwner.value !== owner) storedAccess.value = null
+    accessOwner.value = owner
     loading.value = true
+    loaded.value = false
     error.value = null
     try {
-      access.value = await getSubscriptionAccess()
+      const result = await getSubscriptionAccess()
+      if (identity() === owner) storedAccess.value = result
     } catch {
-      access.value = null
-      error.value = 'Não foi possível consultar o plano agora.'
+      if (identity() === owner) {
+        storedAccess.value = null
+        error.value = 'Não foi possível consultar o plano agora.'
+      }
     }
-    finally { loaded.value = true; loading.value = false }
+    finally { loaded.value = identity() === owner; loading.value = false }
   }
 
   const refreshAfterLimitError = async (error: unknown) => {
@@ -49,7 +58,6 @@ export const useSubscriptionAccess = () => {
   const isLocked = (to: string) => {
     if (!isFree.value) return false
     if (to.startsWith('/marketplaces')) return access.value?.features.marketplaces === false
-    if (to.startsWith('/relatorios')) return access.value?.features.advancedReports === false
     return false
   }
 

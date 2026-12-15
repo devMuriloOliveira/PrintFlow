@@ -2,6 +2,7 @@ import { hasDatabase, withTenant } from '../db/pool.js'
 import { blindIndex } from '../security/crypto.js'
 import { createSalesFulfillmentPlan, fulfillSalesFulfillmentPlan, reduceSalesFulfillmentPlan, releaseSalesFulfillmentPlan } from './salesFulfillment.js'
 import { writeOperationalNotification } from './operationalEvents.js'
+import { resolveTenantEntitlement, supportsSubscriptionFeature } from './subscriptionEntitlements.js'
 
 const text = (value) =>
   String(value || '')
@@ -298,15 +299,16 @@ export const enqueueMarketplaceSaleForPrinting = async (integration, sale) => {
   const sku = text(sale.sku)
   const productName = text(sale.productName)
   const orderStatus = String(sale.status || '').toLowerCase()
+  const closingStatus = ['cancelled', 'canceled'].includes(orderStatus)
 
-  if (sale.requiresReview || !sku && !productName) {
+  if (!closingStatus && (sale.requiresReview || !sku && !productName)) {
     return null
   }
 
-  if (integration.platform === 'shopee' && ['unpaid', 'pending', 'cancel_pending', 'return_requested'].includes(orderStatus)) {
+  if (!closingStatus && integration.platform === 'shopee' && ['unpaid', 'pending', 'cancel_pending', 'return_requested'].includes(orderStatus)) {
     return null
   }
-  if (integration.platform === 'amazon' && !canQueueAmazonMarketplaceSale(sale)) {
+  if (!closingStatus && integration.platform === 'amazon' && !canQueueAmazonMarketplaceSale(sale)) {
     return null
   }
 
@@ -326,6 +328,8 @@ export const enqueueMarketplaceSaleForPrinting = async (integration, sale) => {
       await fulfillSalesFulfillmentPlan({ client, tenantId, sourceType: 'tracked_sale', sourceId: sale.id })
       return null
     }
+    const entitlement = await resolveTenantEntitlement(tenantId, client)
+    if (entitlement.mode === 'read_only' || !supportsSubscriptionFeature(entitlement, 'marketplaces')) return null
     const linkedProductResult = sku
       ? await client.query(
         `

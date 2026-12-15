@@ -7,11 +7,17 @@ export const verifyGoogleCredential = async (credential) => {
   const token = String(credential || '').trim()
   if (!token) throw new Error('Credencial do Google ausente.')
 
-  const response = await fetch(`${GOOGLE_TOKEN_INFO_URL}${encodeURIComponent(token)}`)
-  if (!response.ok) throw new Error('Nao foi possivel validar a conta Google.')
-  const profile = await response.json()
+  let profile
+  try {
+    const response = await fetch(`${GOOGLE_TOKEN_INFO_URL}${encodeURIComponent(token)}`, { signal: AbortSignal.timeout(5000) })
+    if (!response.ok) throw new Error('Google token validation failed')
+    profile = await response.json()
+  } catch {
+    throw new Error('Nao foi possivel validar a conta Google.')
+  }
   const now = Math.floor(Date.now() / 1000)
-  if (profile.aud !== env.googleClientId || profile.iss !== 'https://accounts.google.com' || Number(profile.exp || 0) <= now) {
+  const expiresAt = Number(profile?.exp)
+  if (profile?.aud !== env.googleClientId || profile?.iss !== 'https://accounts.google.com' || !Number.isFinite(expiresAt) || expiresAt <= now) {
     throw new Error('Credencial do Google invalida ou expirada.')
   }
   if (profile.email_verified !== 'true' || !profile.email || !profile.sub) {

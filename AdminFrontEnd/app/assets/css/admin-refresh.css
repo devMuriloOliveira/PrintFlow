@@ -161,11 +161,11 @@ h1, h2, h3, .admin-logo strong, .metrics-grid strong, .company-summary strong, .
 .login-box { width: 100%; max-width: 440px; min-width: 0; margin: auto; border-color: #dbe4f0; border-radius: 18px; padding: 39px 38px; box-shadow: 0 24px 70px rgba(20,40,75,.12); }
 .login-box .eyebrow { display: inline-block; margin-bottom: 9px; color: #365dc3; font-size: 10px; font-weight: 800; letter-spacing: .17em; }
 .login-box h1 { margin: 3px 0 9px; font: 800 26px/1.2 Manrope,'DM Sans',Arial,sans-serif; letter-spacing: -.04em; }
-.login-box p { margin: 0 0 22px; color: #69768b; font-size: 12px; line-height: 1.5; }
-.login-box label { gap: 7px; margin-top: 16px; color: #41516a; font-size: 11px; }
-.login-box input { min-height: 43px; font-size: 13px; }
-.login-box button { min-height: 44px; margin-top: 24px; font-size: 12px; }
-.login-box .error { margin: 13px 0 0; font-size: 11px; }
+.login-box p { margin: 0 0 22px; color: #58677d; font-size: 14px; line-height: 1.5; }
+.login-box label { gap: 7px; margin-top: 16px; color: #41516a; font-size: 13px; }
+.login-box input { min-height: 46px; font-size: 16px; }
+.login-box button { min-height: 46px; margin-top: 24px; font-size: 14px; }
+.login-box .error { margin: 13px 0 0; font-size: 13px; }
 
 @media (max-width: 1250px) {
   .dashboard-priority, .dashboard-metrics { grid-template-columns: repeat(2,minmax(0,1fr)) !important; }

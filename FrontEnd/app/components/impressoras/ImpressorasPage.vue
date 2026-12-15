@@ -81,7 +81,7 @@ const durationSeconds = (value: unknown) => {
 const estimatedSecondsForJob = (job: any) => {
   const reported = Number(job?.estimatedPrintSeconds || 0)
   if (reported > 0) return reported
-  return durationSeconds(productForJob(job)?.time) * Math.max(1, Number(job?.quantity || 1))
+  return durationSeconds(productForJob(job)?.time)
 }
 const remainingSecondsForJob = (job: any) => {
   const total = estimatedSecondsForJob(job)
@@ -105,6 +105,17 @@ const queueEstimate = (job: any) => {
 }
 const monitoringPaused = computed(() => Boolean(activePrintJob.value && selectedAgentPrinterId.value && !agentIsOnline(selectedAgent.value)))
 const selectedQueueProduct = computed(() => products.value.find((product: any) => String(product.id || '') === String(queueProductId.value || '')))
+const queueBatchPlan = (product: any, requestedValue: unknown) => {
+  const configuredUnits = Number(product?.costBreakdown?.unitsPerRun ?? product?.costBreakdown?.batchQuantity ?? 1)
+  const rawUnits = Math.floor(configuredUnits)
+  const invalidYield = configuredUnits > 1000
+  const unitsPerRun = Number.isInteger(rawUnits) && rawUnits > 0 ? rawUnits : 1
+  const rawRequested = Math.floor(Number(requestedValue ?? 1))
+  const requested = Number.isInteger(rawRequested) && rawRequested > 0 ? rawRequested : 1
+  const runs = Math.ceil(requested / unitsPerRun)
+  return { unitsPerRun, runs, surplus: runs * unitsPerRun - requested, invalidYield }
+}
+const selectedQueueBatch = computed(() => queueBatchPlan(selectedQueueProduct.value, queueQuantity.value))
 const productForJob = (job: any) => products.value.find((product: any) => String(product.id || '') === String(job.productId || ''))
 const jobNeedsGcodePreparation = (job: any) => {
   const product = productForJob(job) || job
@@ -209,8 +220,17 @@ const printReadinessError = (job: any) => {
 }
 const printJobStatusLabel = (status: string) => ({ awaiting_confirmation: 'Aguardando confirmação', queued: 'Na fila', starting: 'Iniciando', printing: 'Imprimindo', paused: 'Pausado', completed: 'Concluído', failed: 'Falhou', cancelled: 'Cancelado' }[status] || status || '-')
 const printJobBadgeClass = (status: string) => ({ awaiting_confirmation: 'badge--orange', queued: '', starting: 'badge--orange', printing: 'badge--orange', paused: 'badge--purple', completed: 'badge--green', failed: 'badge--red', cancelled: 'badge--red' }[status] || '')
-const qualityApprovedFor = (job: any) => qualityApproved[String(job.id)] ?? Number(job.quantity || 0)
+const qualityApprovedFor = (job: any) => {
+  const value = qualityApproved[String(job.id)]
+  return value == null || value === '' ? null : Number(value)
+}
+const qualityRejectedFor = (job: any) => {
+  const approved = qualityApprovedFor(job)
+  return approved == null ? null : Math.max(0, Number(job.quantity || 0) - approved)
+}
 const approveQuality = async (job: any) => {
+  const enteredValue = qualityApproved[String(job.id)]
+  if (enteredValue == null || enteredValue === '') return notify('Informe quantas peças foram aprovadas antes de conferir o lote.', 'info')
   const approved = Number(qualityApprovedFor(job))
   const rejected = Number(job.quantity || 0) - approved
   if (!Number.isInteger(approved) || approved < 0 || rejected < 0) return notify('Informe uma quantidade aprovada válida.', 'info')
@@ -227,6 +247,7 @@ const newPrinterPath = '/impressoras/nova'
 const removePrinter = async (printer: any) => {
   if (!printer.id || !window.confirm(`Excluir impressora?\n\n${printer.name}\n\nEsta ação não poderá ser desfeita.`)) return
   await deleteItem('printers', printer.id)
+  void subscription.load(true)
   notify('Impressora excluída com sucesso.')
 }
 const tokenHeaders = () => {
@@ -406,7 +427,7 @@ const addProductToQueue = async () => {
     })
     queueProductId.value = ''
     queueQuantity.value = 1
-    notify('Produto adicionado na fila da impressora.')
+    notify('Produção adicionada à fila da impressora.')
   } catch (error) {
     notify(error instanceof Error ? error.message : 'Não foi possível adicionar na fila.', 'info')
   } finally {
@@ -507,7 +528,11 @@ const startPrintJob = async (job: any) => {
     if (!response.ok) throw new Error(data?.error || 'Não foi possível iniciar a impressão.')
     const result = await waitForCommandResult(String(data.command.id))
     if (result?.success === false) throw new Error(result.error || 'O Agent não conseguiu iniciar a impressão.')
-    notify('Impressão iniciada pelo Agent.')
+    if (result?.result?.startConfirmation === 'unconfirmed') {
+      notify('Comando enviado pelo Agent, mas o início da impressão não foi confirmado. Verifique a impressora antes de tentar novamente.', 'info')
+    } else {
+      notify('Impressão iniciada pelo Agent.')
+    }
     await refreshPrinterData()
     await loadPrinterStatus(printer, { silent: true })
   } catch (error) {
@@ -578,14 +603,15 @@ const completePrintJob = async (job: any) => {
   }
 }
 const cancelPrintJob = async (job: any) => {
+  if (!job?.id || queueLoadingId.value) return
   const title = job.title || job.productName || 'Impressão'
   const status = printJobStatusLabel(String(job.status || ''))
   if (String(job.status || '') === 'starting') {
-    notify('A impressão está iniciando. Aguarde a resposta do Agent ou cancele pela impressora.', 'info')
+    notify('O início ainda está pendente. Não tente iniciar novamente: o comando pode estar em andamento ou na fila da impressora.', 'info')
     return
   }
-  if (!window.confirm(`Confirmar cancelamento de impressão?\n\nItem: ${title}\nStatus: ${status}\n\nEsta ação remove o item da fila. Se a impressão já estiver rodando fisicamente, use também o botão Cancelar da impressora.`)) return
-  if (!job?.id || queueLoadingId.value) return
+  const confirmation = `Confirmar cancelamento de impressão?\n\nItem: ${title}\nStatus: ${status}\n\nEsta ação remove o item da fila. Se a impressão já estiver rodando fisicamente, use também o botão Cancelar da impressora.`
+  if (!window.confirm(confirmation)) return
   queueLoadingId.value = String(job.id)
   try {
     await cancelQueuedPrintJob(String(job.id))
@@ -663,7 +689,7 @@ onBeforeUnmount(() => {
         <article v-for="job in pendingQualityJobs" :key="job.id" class="quality-job">
           <div><strong>{{ job.title || job.productName }}</strong><small>{{ job.quantity }} produzida(s) · {{ job.fulfillmentStatus || 'produção avulsa' }}</small></div>
           <label class="quality-job__field"><span>Peças boas</span><input v-model.number="qualityApproved[String(job.id)]" type="number" min="0" :max="job.quantity"></label>
-          <div class="quality-job__reject"><small>Refugo</small><strong>{{ Math.max(0, Number(job.quantity || 0) - Number(qualityApprovedFor(job))) }}</strong></div>
+          <div class="quality-job__reject"><small>Refugo</small><strong>{{ qualityRejectedFor(job) ?? '—' }}</strong></div>
           <button type="button" class="btn btn--primary" :disabled="queueLoadingId !== ''" @click="approveQuality(job)">{{ queueLoadingId === `quality:${job.id}` ? 'Salvando...' : 'Conferir lote' }}</button>
         </article>
       </div>
@@ -763,9 +789,9 @@ onBeforeUnmount(() => {
             </div>
 
             <section class="production-focus">
-              <div class="section-label"><span>Produção atual</span><small>{{ activePrintJob ? 'Em acompanhamento' : 'Sem trabalho registrado' }}</small></div>
+              <div class="section-label"><span>Produção atual</span><small>{{ activePrintJob?.status === 'starting' ? 'Aguardando confirmação do início' : activePrintJob ? 'Em acompanhamento' : 'Sem trabalho registrado' }}</small></div>
               <div v-if="activePrintJob" class="current-job">
-                <div class="current-job__top"><div><small>Peça em produção</small><h3>{{ activePrintJob.title || activePrintJob.productName }}</h3></div><strong>{{ selectedLiveStatus?.progress == null ? '—' : `${selectedLiveStatus.progress}%` }}</strong></div>
+                <div class="current-job__top"><div><small>{{ activePrintJob.status === 'starting' ? 'Peça aguardando confirmação' : 'Peça em produção' }}</small><h3>{{ activePrintJob.title || activePrintJob.productName }}</h3></div><strong>{{ selectedLiveStatus?.progress == null ? '—' : `${selectedLiveStatus.progress}%` }}</strong></div>
                 <div v-if="selectedLiveStatus?.progress != null" class="current-job__track"><i :style="{ width: `${Math.min(100, Math.max(0, Number(selectedLiveStatus?.progress || 0)))}%` }" /></div>
                 <p v-else class="current-job__unavailable">Progresso não informado pela impressora</p>
                 <div class="current-job__meta"><span><small>Quantidade</small><strong>{{ activePrintJob.quantity || 1 }}</strong></span><span><small>Estado</small><strong>{{ selectedLiveStatus?.state || printJobStatusLabel(activePrintJob.status) }}</strong></span><span><small>Arquivo</small><strong>{{ selectedLiveStatus?.file || productForJob(activePrintJob)?.printFileName || '—' }}</strong></span></div>
@@ -806,9 +832,14 @@ onBeforeUnmount(() => {
               <p v-if="monitoringPaused" class="queue-agent-notice"><UiIcon name="info" :size="15" /><span>O Agent está offline. O monitoramento será retomado quando ele reconectar; a impressão física não é reiniciada automaticamente para evitar duplicidade.</span></p>
               <div class="queue-composer">
                 <label class="field"><span>Produto</span><select v-model="queueProductId"><option value="">Selecionar produto</option><option v-for="product in products" :key="product.id || product.sku" :value="product.id">{{ product.name }}</option></select></label>
-                <label class="field queue-composer__qty"><span>Qtd.</span><input v-model.number="queueQuantity" type="number" min="1"></label>
-                <button type="button" class="btn btn--primary" :disabled="!queueProductId || queueLoadingId !== ''" @click="addProductToQueue"><UiIcon name="plus" :size="16" />Adicionar à fila</button>
+                <label class="field queue-composer__qty"><span>Unidades</span><input v-model.number="queueQuantity" type="number" min="1" step="1"></label>
+                <button type="button" class="btn btn--primary" :disabled="!queueProductId || queueLoadingId !== '' || selectedQueueBatch.invalidYield || selectedQueueBatch.runs > 100" @click="addProductToQueue"><UiIcon name="plus" :size="16" />Adicionar à fila</button>
               </div>
+              <p v-if="selectedQueueProduct" class="queue-batch-info" role="status">
+                <template v-if="selectedQueueBatch.invalidYield">O produto declara mais de 1.000 unidades por impressão. Revise o cadastro antes de adicioná-lo à fila.</template>
+                <template v-else-if="selectedQueueBatch.runs > 100">São permitidas até 100 impressões por solicitação. Reduza a quantidade.</template>
+                <template v-else>{{ selectedQueueBatch.runs }} impressão(ões) de {{ selectedQueueBatch.unitsPerRun }} unidade(s) por arquivo<span v-if="selectedQueueBatch.surplus"> · {{ selectedQueueBatch.surplus }} unidade(s) excedente(s), sujeitas à conferência</span>.</template>
+              </p>
               <div v-if="!selectedPrinterJobs.length" class="queue-empty"><strong>Fila livre</strong><small>Adicione um produto para preparar o próximo trabalho.</small></div>
               <article v-for="(job, index) in selectedPrinterJobs" :key="job.id" class="queue-item" :class="{ 'queue-item--dragging': draggedQueueJobId === String(job.id) }" :draggable="job.status === 'queued'" @dragstart="startQueueDrag(job, $event)" @dragend="draggedQueueJobId = ''" @dragover.prevent @drop.prevent="dropQueueJob(job)">
                 <div class="queue-item__order">{{ index + 1 }}</div>
@@ -816,6 +847,7 @@ onBeforeUnmount(() => {
                   <div class="queue-item__head"><div><strong>{{ job.title || job.productName }}</strong><small>{{ job.quantity }} unidade(s) <template v-if="job.status === 'queued'">· {{ queueEstimate(job) }}</template></small></div><span class="badge" :class="printJobBadgeClass(job.status)">{{ printJobStatusLabel(job.status) }}</span></div>
                   <div class="queue-item__checks"><span class="badge" :class="productValidationBadgeClass(productForJob(job))">Receita: {{ productValidationLabel(productForJob(job)) }}</span><label class="field queue-item__printer"><span>Impressora</span><select :value="job.printerId" @change="changePrintJobPrinter(job, ($event.target as HTMLSelectElement).value)"><option v-for="printer in printers" :key="printer.id || printer.code" :value="printer.id">{{ printer.name }}</option></select></label></div>
                   <p v-if="job.status === 'queued' && printReadinessError(job)" class="queue-item__error"><strong>Bloqueio:</strong> {{ printReadinessError(job) }}</p>
+                  <p v-if="job.status === 'starting'" class="queue-item__error">Início pendente. Não tente iniciar novamente: o comando pode estar em andamento ou na fila da impressora.</p>
                   <details v-if="job.attempts?.length || job.retryOfJobId" class="queue-item__attempts"><summary>Histórico de tentativas{{ job.retryOfJobId ? ' · reimpressão' : '' }}</summary><ol v-if="job.attempts?.length"><li v-for="attempt in job.attempts" :key="attempt.attemptNo"><strong>Tentativa {{ attempt.attemptNo }}</strong><span>{{ attempt.status }}<template v-if="attempt.errorCode"> · {{ attempt.errorCode }}</template></span><time>{{ formatDateTime(attempt.completedAt || attempt.createdAt) }}</time></li></ol><p v-else>Esta é uma nova tentativa criada a partir de uma impressão anterior.</p></details>
                   <div class="queue-item__actions">
                     <button v-if="job.status === 'queued'" type="button" class="machine-action machine-action--neutral" :disabled="queueLoadingId !== ''" @click="movePrintJob(job, 'up')">↑ Subir</button>
@@ -891,6 +923,7 @@ onBeforeUnmount(() => {
 .telemetry-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }.telemetry-grid > div { min-width:0; border:1px solid var(--line); border-radius:10px; background:var(--machine-panel); padding:11px; }.telemetry-grid small { display:block; color:var(--muted); font-size:8px; text-transform:uppercase; }.telemetry-grid strong { display:block; margin-top:7px; font-size:19px; font-variant-numeric:tabular-nums; }.telemetry-grid strong span { margin-left:2px; color:var(--muted); font-size:9px; }.telemetry-grid__state { overflow:hidden; font-size:11px !important; text-overflow:ellipsis; white-space:nowrap; }.text-action { border:0; color:var(--blue); background:transparent; padding:3px; font-size:9px; font-weight:800; cursor:pointer; }.text-action:disabled { opacity:.45; cursor:not-allowed; }.text-action--danger { color:var(--red); }.machine-error { border-radius:8px; color:#a32931; background:#fff0f0; margin:10px 0 0; padding:9px; font-size:9px; }.machine-controls { display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }.machine-action { display:inline-flex; min-height:34px; align-items:center; justify-content:center; gap:6px; border:1px solid #cbd8ea; border-radius:9px; color:#17375f; background:#fff; padding:0 11px; font-size:10px; font-weight:800; cursor:pointer; transition:transform .15s ease, box-shadow .15s ease, border-color .15s ease; }.machine-action:hover:not(:disabled) { border-color:#91b3e5; box-shadow:0 4px 12px rgba(29,78,150,.12); transform:translateY(-1px); }.machine-action:focus-visible { outline:3px solid rgba(59,130,246,.3); outline-offset:2px; }.machine-action:disabled { cursor:not-allowed; opacity:.5; }.machine-action--slice { border-color:#8fb4ee; color:#fff; background:#2d6ad4; }.machine-action--danger { border-color:#fecaca; color:#b4232d; background:#fff7f7; }.machine-action--neutral { color:#49566a; background:#f8fafc; }
 .machine-diagnostic { border-bottom:1px solid #f1dada; color:#823d42; background:#fffafa; margin:0; padding:8px 20px; font-size:9px; line-height:1.45; }
 .queue-composer { display:grid; grid-template-columns:minmax(0,1fr) 74px auto; align-items:end; gap:8px; margin-bottom:12px; }.queue-composer label { display:grid; gap:5px; }.queue-composer label span { color:var(--muted); font-size:9px; font-weight:700; }.queue-composer select,.queue-composer input { width:100%; }.queue-empty { display:grid; place-items:center; min-height:90px; border:1px dashed #cbd5e1; border-radius:10px; color:var(--muted); text-align:center; }.queue-empty strong,.queue-empty small { display:block; }.queue-empty strong { color:var(--ink); font-size:11px; }.queue-empty small { margin-top:3px; font-size:9px; }
+.queue-batch-info { margin:0 0 12px; color:var(--muted); font-size:12px; line-height:1.5; overflow-wrap:anywhere; }
 .queue-item { display:grid; grid-template-columns:28px minmax(0,1fr); gap:10px; border-top:1px solid #edf0f4; padding:12px 0; }.queue-item__order { display:grid; width:28px; height:28px; place-items:center; border-radius:8px; color:#52627a; background:#eef2f7; font-size:10px; font-weight:850; }.queue-item__body { min-width:0; }.queue-item__head,.queue-item__checks,.queue-item__actions { display:flex; align-items:center; justify-content:space-between; gap:8px; }.queue-item__head strong,.queue-item__head small { display:block; }.queue-item__head strong { font-size:11px; }.queue-item__head small { margin-top:3px; color:var(--muted); font-size:9px; }.queue-item__checks { justify-content:flex-start; margin-top:8px; }.queue-item__checks select { max-width:170px; height:28px; font-size:9px; }.queue-item__error { color:var(--red); margin:8px 0 0; font-size:9px; line-height:1.45; }.queue-item__actions { justify-content:flex-end; margin-top:9px; }
 .queue-agent-notice { display:flex; align-items:flex-start; gap:7px; margin:0 0 12px; border:1px solid #f2d09a; border-radius:9px; color:#855100; background:#fffaf0; padding:9px 10px; font-size:9px; line-height:1.45; }.queue-agent-notice .ui-icon { flex:0 0 auto; margin-top:1px; }.queue-item[draggable="true"] { cursor:grab; }.queue-item--dragging { opacity:.52; }.queue-item__attempts { margin-top:9px; border-left:2px solid #dfe8f6; padding-left:9px; color:#52627a; font-size:9px; }.queue-item__attempts summary { color:var(--blue); cursor:pointer; font-weight:800; }.queue-item__attempts ol { display:grid; gap:4px; margin:7px 0 0; padding:0; list-style:none; }.queue-item__attempts li { display:grid; grid-template-columns:auto 1fr auto; gap:6px; }.queue-item__attempts time { color:var(--muted); white-space:nowrap; }.queue-item__attempts p { margin:6px 0 0; }
 .machine-specs { display:grid; grid-template-columns:repeat(3,1fr); gap:1px; background:var(--line); }.machine-specs > div { min-width:0; padding:13px 16px; background:#fafbfd; }.machine-specs small,.machine-specs strong { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.machine-specs small { color:var(--muted); font-size:8px; text-transform:uppercase; }.machine-specs strong { margin-top:5px; font-size:10px; }.machine-console__empty { display:grid; min-height:620px; place-items:center; align-content:center; text-align:center; }

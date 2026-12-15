@@ -13,11 +13,159 @@ const hydratedFor = ref('')
 const selectedPrintFile = ref<File | null>(null)
 const selectedImageFile = ref<File | null>(null)
 const imagePreviewUrl = ref('')
-const recipeImported = ref(false)
 const recipeEnabled = ref(false)
+const recipeOrigin = ref<any>(null)
+const manuallyEditedRecipeFields = ref(new Set<string>())
 const allowedPrintFileFormats = new Set(['3mf', 'gcode', 'bgcode'])
-const form = reactive({ name: '', sku: '', category: 'Decoração', description: '', status: 'Ativo', thumb: 'vase', printerId: '', filamentId: '', weight: 0, wastePercent: 0, failurePercent: 0, hours: 0, minutes: 0, unitsPerRun: 1, layer: 0.2, infill: 15, dimensions: '', printFileName: '', printFileFormat: '', printFileHash: '', printFileSizeBytes: 0, printFileStorageKey: '', nozzleMm: 0.4, bedTemperature: 60, nozzleTemperature: 205, support: false, scalePercent: 100, allowedMaterials: 'PLA', validationStatus: 'needs_validation', validationMessage: '', packaging: 0, materials: 0, labor: 0, setupMinutes: 0, postProcessingMinutes: 0, packagingMinutes: 0, laborRatePerHour: 0, printerPurchasePrice: 0, printerLifespanHours: 5000, machineMaintenancePerHour: 0, minimumPrice: 0, energy: true, shopeeFee: 0, otherMarketplaceFee: 0, marketplaceFee: 0, taxPercent: 0, otherCosts: 0, price: 0, desiredMargin: 40 })
+const form = reactive({ name: '', sku: '', category: 'Decoração', description: '', status: 'Ativo', thumb: 'vase', printerId: '', filamentId: '', weight: 0, wastePercent: 0, failurePercent: 0, hours: 0, minutes: 0, unitsPerRun: 1, layer: 0.2, infill: 15, dimensions: '', printFileName: '', printFileFormat: '', printFileHash: '', printFileSizeBytes: 0, printFileStorageKey: '', plateIndex: '' as number | string, plateOptions: [] as Array<{ index: number; name: string }>, plateInventoryHash: '', nozzleMm: 0.4, bedTemperature: 60, nozzleTemperature: 205, support: false, scalePercent: 100, allowedMaterials: 'PLA', validationStatus: 'needs_validation', validationMessage: '', packaging: 0, materials: 0, labor: 0, setupMinutes: 0, postProcessingMinutes: 0, packagingMinutes: 0, laborRatePerHour: 0, printerPurchasePrice: 0, printerLifespanHours: 5000, machineMaintenancePerHour: 0, minimumPrice: 0, energy: true, shopeeFee: 0, otherMarketplaceFee: 0, marketplaceFee: 0, taxPercent: 0, otherCosts: 0, price: 0, desiredMargin: 40 })
 const hasPrintRecipe = computed(() => Boolean(selectedPrintFile.value || form.printFileName.trim() || form.printFileStorageKey.trim()))
+const hasStoredRecipeSettings = (product: any) => {
+  const profile = product.printProfile || {}
+  const compatibility = product.compatibility || {}
+  return Boolean(
+    product.dimensions?.trim() ||
+    Number(product.layer) > 0 ||
+    Number(product.infill) > 0 ||
+    Number(profile.layerHeightMm) > 0 ||
+    Number(profile.infillPercent) > 0 ||
+    Number(profile.nozzleTemperature) > 0 ||
+    Number(profile.bedTemperature) > 0 ||
+    (Number(profile.plateIndex) > 0 && Boolean(product.printFileHash) && profile.plateInventoryHash === product.printFileHash) ||
+    (Array.isArray(profile.plateOptions) && profile.plateOptions.length > 0 && Boolean(product.printFileHash) && profile.plateInventoryHash === product.printFileHash) ||
+    typeof profile.support === 'boolean' ||
+    Number(compatibility.nozzleMm) > 0 ||
+    (Array.isArray(compatibility.materials) && compatibility.materials.length > 0) ||
+    (Number(profile.scalePercent) > 0 && Number(profile.scalePercent) !== 100)
+  )
+}
+const hasRecipeDataForSave = () => recipeEnabled.value && Boolean(
+  hasPrintRecipe.value ||
+  Number(form.plateIndex) > 0 ||
+  (Array.isArray(form.plateOptions) && form.plateOptions.length > 0) ||
+  form.dimensions.trim() ||
+  Number(form.layer) > 0 ||
+  Number(form.infill) > 0 ||
+  Number(form.nozzleMm) > 0 ||
+  Number(form.bedTemperature) > 0 ||
+  Number(form.nozzleTemperature) > 0 ||
+  (Number(form.scalePercent) > 0 && Number(form.scalePercent) !== 100) ||
+  String(form.allowedMaterials || '').trim() ||
+  form.support != null
+)
+const recipeFieldHasValue = (field: string, value: unknown) => {
+  if (field === 'support') return typeof value === 'boolean'
+  if (field === 'scalePercent') return Number(value) > 0 && Number(value) !== 100
+  if (field === 'materials') return Array.isArray(value) ? value.length > 0 : Boolean(String(value || '').trim())
+  if (field === 'dimensions') return Boolean(String(value || '').trim())
+  return value != null && Number(value) > 0
+}
+const recipeFieldOrigin = (field: string, value: unknown, origin: any, fileHash: string, hasFile: boolean, editedManually = false) => {
+  if (!recipeFieldHasValue(field, value)) return 'Não informado'
+  if (editedManually || origin?.manualFields?.includes(field)) return 'Informado manualmente'
+  if (!hasFile) return 'Informado manualmente'
+  if (!fileHash) return 'Aguardando extração'
+  if (!origin || origin.fileHash !== fileHash) return 'Origem não registrada'
+  if (!Object.hasOwn(origin.extracted || {}, field)) return 'Origem não registrada'
+  const extractedValue = origin.extracted[field]
+  const normalizedValue = field === 'materials' && typeof value === 'string'
+    ? value.split(',').map((item) => item.trim()).filter(Boolean)
+    : value
+  return JSON.stringify(normalizedValue) === JSON.stringify(extractedValue)
+    ? 'Valor do arquivo'
+    : 'Alterado manualmente'
+}
+const buildRecipeOrigin = (current: any, values: Record<string, unknown>, hasFile: boolean, fileHash: string, editedFields: string[]) => {
+  const fileMatches = Boolean(hasFile && fileHash && current?.fileHash === fileHash)
+  const manualFields = new Set<string>(Array.isArray(current?.manualFields) ? current.manualFields : [])
+  const extracted = fileMatches ? { ...(current?.extracted || {}) } : {}
+  const fieldValues: Record<string, unknown> = {
+    dimensions: values.dimensions,
+    layerHeightMm: values.layer,
+    infillPercent: values.infill,
+    nozzleMm: values.nozzleMm,
+    nozzleTemperature: values.nozzleTemperature,
+    bedTemperature: values.bedTemperature,
+    support: values.support,
+    scalePercent: values.scalePercent,
+    materials: values.allowedMaterials
+  }
+  for (const field of Object.keys(fieldValues)) {
+    if (!recipeFieldHasValue(field, fieldValues[field])) manualFields.delete(field)
+  }
+  if (!hasFile) {
+    for (const [field, value] of Object.entries(fieldValues)) {
+      if (recipeFieldHasValue(field, value)) manualFields.add(field)
+    }
+  }
+  for (const field of editedFields) {
+    if (recipeFieldHasValue(field, fieldValues[field])) manualFields.add(field)
+  }
+  return {
+    fileHash: fileMatches ? current.fileHash : '',
+    format: fileMatches ? current.format : '',
+    extracted,
+    manualFields: [...manualFields].sort()
+  }
+}
+const recipeFieldLabel = (field: string, value: unknown) => recipeFieldOrigin(
+  field,
+  value,
+  recipeOrigin.value,
+  form.printFileHash,
+  hasPrintRecipe.value,
+  manuallyEditedRecipeFields.value.has(field)
+)
+const markRecipeFieldManual = (field: string) => {
+  manuallyEditedRecipeFields.value = new Set([...manuallyEditedRecipeFields.value, field])
+  if (form.validationStatus === 'validated') {
+    form.validationStatus = 'needs_validation'
+    form.validationMessage = 'Parâmetros alterados manualmente; revise e valide novamente.'
+  }
+}
+const buildRecipePayload = (saveRecipe: boolean, allowedMaterials: string[], source: any = null) => {
+  if (!saveRecipe) {
+    return {
+      layer: 0,
+      infill: 0,
+      dimensions: '',
+      printFileName: '',
+      printFileFormat: '',
+      printFileHash: '',
+      printFileSizeBytes: 0,
+      printFileStorageKey: '',
+      printProfile: {},
+      compatibility: {},
+      validationStatus: 'needs_validation',
+      validationMessage: 'Produto cadastrado sem receita de impressão.'
+    }
+  }
+  return {
+    layer: Number(form.layer) || 0,
+    infill: Number(form.infill) || 0,
+    dimensions: form.dimensions,
+    printFileName: form.printFileName,
+    printFileFormat: form.printFileFormat,
+    printFileHash: form.printFileHash,
+    printFileSizeBytes: form.printFileSizeBytes,
+    printFileStorageKey: form.printFileStorageKey,
+    printProfile: {
+      ...(Number(form.layer) > 0 ? { layerHeightMm: Number(form.layer) } : {}),
+      ...(Number(form.infill) > 0 ? { infillPercent: Number(form.infill) } : {}),
+      ...(Number(form.nozzleTemperature) > 0 ? { nozzleTemperature: Number(form.nozzleTemperature) } : {}),
+      ...(Number(form.bedTemperature) > 0 ? { bedTemperature: Number(form.bedTemperature) } : {}),
+      ...(form.support == null ? {} : { support: form.support }),
+      ...(Number(form.scalePercent) > 0 && Number(form.scalePercent) !== 100 ? { scalePercent: Number(form.scalePercent) } : {}),
+      ...(Array.isArray(form.plateOptions) && form.plateOptions.length ? { plateOptions: form.plateOptions, plateInventoryHash: form.plateInventoryHash || form.printFileHash } : {}),
+      ...(Number.isSafeInteger(Number(form.plateIndex)) && Number(form.plateIndex) > 0
+        ? { plateIndex: Number(form.plateIndex), plateInventoryHash: form.plateInventoryHash || form.printFileHash }
+        : {}),
+      ...(source ? { recipeOrigin: source } : {})
+    },
+    compatibility: { materials: allowedMaterials, ...(Number(form.nozzleMm) > 0 ? { nozzleMm: Number(form.nozzleMm) } : {}) },
+    validationStatus: form.validationStatus,
+    validationMessage: form.validationMessage
+  }
+}
 const selectedPrinter = computed(() => printers.value.find((printer) => printer.id === form.printerId))
 const selectedFilament = computed(() => filaments.value.find((filament) => filament.id === form.filamentId))
 const kwhCost = computed(() => Number(settings.value?.kwh || 0.68))
@@ -120,6 +268,10 @@ const handlePrintFileSelect = (event: Event) => {
     return
   }
   selectedPrintFile.value = file
+  form.plateIndex = ''
+  form.plateOptions = []
+  form.plateInventoryHash = ''
+  if (!recipeEnabled.value) clearUnknownRecipeValues()
   recipeEnabled.value = true
   form.printFileName = file.name
   form.printFileFormat = format
@@ -129,8 +281,36 @@ const handlePrintFileSelect = (event: Event) => {
   form.validationStatus = 'needs_validation'
   form.validationMessage = 'Arquivo selecionado. Salve para enviar e depois valide a receita.'
 }
+const clearUnknownRecipeValues = () => Object.assign(form, {
+  layer: '', infill: '', nozzleMm: '', bedTemperature: '', nozzleTemperature: '',
+  support: null, scalePercent: '', allowedMaterials: ''
+})
+const enableRecipe = () => {
+  recipeEnabled.value = true
+  if (hasPrintRecipe.value) return
+  clearUnknownRecipeValues()
+  form.validationStatus = 'needs_validation'
+  form.validationMessage = 'Sem arquivo de impressão; parâmetros devem ser informados manualmente.'
+}
 const hydrateForm = (product: any) => {
   const time = splitTime(product.time)
+  const hasFile = Boolean(product.printFileName || product.printFileStorageKey)
+  const hasRecipeData = hasFile || hasStoredRecipeSettings(product)
+  const profile = product.printProfile || {}
+  const inventoryMatches = Boolean(product.printFileHash && profile.plateInventoryHash === product.printFileHash)
+  const plateOptions = inventoryMatches && Array.isArray(profile.plateOptions) ? profile.plateOptions : []
+  const savedPlateIndex = Number(profile.plateIndex)
+  const plateIndex = inventoryMatches && Number.isSafeInteger(savedPlateIndex) && savedPlateIndex > 0
+    ? savedPlateIndex
+    : plateOptions.length === 1 ? Number(plateOptions[0].index) : ''
+  const recipeNumber = (value: unknown, fallback: unknown, defaultValue: number) => {
+    if (hasRecipeData) {
+      const foundValue = [value, fallback].find((candidate) => candidate != null && Number(candidate) > 0)
+      return foundValue == null ? '' : Number(foundValue)
+    }
+    return Number(value || fallback || defaultValue)
+  }
+
   Object.assign(form, {
     name: product.name || '',
     sku: product.sku || '',
@@ -146,20 +326,27 @@ const hydrateForm = (product: any) => {
     hours: time.hours,
     minutes: time.minutes,
     unitsPerRun: Number(product.costBreakdown?.unitsPerRun ?? product.costBreakdown?.batchQuantity ?? product.costBreakdown?.quantity ?? 1),
-    layer: Number(product.layer || product.printProfile?.layerHeightMm || 0.2),
-    infill: Number(product.infill || product.printProfile?.infillPercent || 15),
+    layer: recipeNumber(product.layer, product.printProfile?.layerHeightMm, 0.2),
+    infill: recipeNumber(product.infill, product.printProfile?.infillPercent, 15),
     dimensions: product.dimensions || '',
     printFileName: product.printFileName || '',
     printFileFormat: product.printFileFormat || '',
     printFileHash: product.printFileHash || '',
     printFileSizeBytes: Number(product.printFileSizeBytes || 0),
     printFileStorageKey: product.printFileStorageKey || '',
-    nozzleMm: Number(product.compatibility?.nozzleMm || 0.4),
-    bedTemperature: Number(product.printProfile?.bedTemperature || 60),
-    nozzleTemperature: Number(product.printProfile?.nozzleTemperature || 205),
-    support: product.printProfile?.support === true,
-    scalePercent: Number(product.printProfile?.scalePercent || 100),
-    allowedMaterials: Array.isArray(product.compatibility?.materials) ? product.compatibility.materials.join(', ') : 'PLA',
+    plateIndex,
+    plateOptions,
+    plateInventoryHash: inventoryMatches ? profile.plateInventoryHash : '',
+    nozzleMm: recipeNumber(product.compatibility?.nozzleMm, undefined, 0.4),
+    bedTemperature: recipeNumber(product.printProfile?.bedTemperature, undefined, 60),
+    nozzleTemperature: recipeNumber(product.printProfile?.nozzleTemperature, undefined, 205),
+    support: hasRecipeData && typeof product.printProfile?.support !== 'boolean'
+      ? null
+      : product.printProfile?.support === true,
+    scalePercent: recipeNumber(product.printProfile?.scalePercent, undefined, 100),
+    allowedMaterials: Array.isArray(product.compatibility?.materials)
+      ? product.compatibility.materials.join(', ')
+      : hasRecipeData ? '' : 'PLA',
     validationStatus: product.validationStatus || 'needs_validation',
     validationMessage: product.validationMessage || '',
     packaging: Number(product.packaging || 0),
@@ -182,7 +369,9 @@ const hydrateForm = (product: any) => {
     price: Number(product.price || 0),
     desiredMargin: Number(product.desiredMargin || 40)
   })
-  recipeEnabled.value = Boolean(product.printFileName || product.printFileStorageKey || product.dimensions)
+  recipeOrigin.value = product.printProfile?.recipeOrigin || null
+  manuallyEditedRecipeFields.value = new Set()
+  recipeEnabled.value = Boolean(product.printFileName || product.printFileStorageKey || hasStoredRecipeSettings(product))
 }
 watch([products, editingId], ([list, id]) => {
   if (!id) {
@@ -237,9 +426,11 @@ const validate = () => {
   if (form.printFileFormat && !allowedPrintFileFormats.has(form.printFileFormat.toLowerCase())) errors.printFileFormat = 'Use 3MF, G-code ou BGCODE.'
   const fileExtension = form.printFileName.split('.').pop()?.toLowerCase() || ''
   if (fileExtension && form.printFileFormat && fileExtension !== form.printFileFormat.toLowerCase()) errors.printFileFormat = 'Formato diferente da extensão do arquivo.'
-  if (recipeEnabled.value && (!Number(form.nozzleMm) || Number(form.nozzleMm) <= 0)) errors.nozzleMm = 'Informe o diâmetro do bico usado na receita.'
-  if (recipeEnabled.value && (!Number(form.layer) || Number(form.layer) <= 0)) errors.layer = 'Informe a altura de camada.'
-  if (recipeEnabled.value && (!Number(form.infill) || Number(form.infill) <= 0 || Number(form.infill) > 100)) errors.infill = 'Informe preenchimento entre 1% e 100%.'
+  if (form.validationStatus === 'validated') {
+    if (!Number(form.nozzleMm) || Number(form.nozzleMm) <= 0) errors.nozzleMm = 'Informe o diâmetro do bico usado na receita.'
+    if (!Number(form.layer) || Number(form.layer) <= 0) errors.layer = 'Informe a altura de camada.'
+    if (!Number(form.infill) || Number(form.infill) <= 0 || Number(form.infill) > 100) errors.infill = 'Informe preenchimento entre 1% e 100%.'
+  }
   const printerNozzle = Number((selectedPrinter.value as any)?.nozzleMm || 0)
   if (printerNozzle > 0 && Number(form.nozzleMm) > 0 && Math.abs(Number(form.nozzleMm) - printerNozzle) > 0.01) errors.nozzleMm = `A impressora selecionada está cadastrada com bico de ${printerNozzle} mm.`
   const productDimensions = parseDimensions(form.dimensions)
@@ -255,6 +446,14 @@ const save = async () => {
     const hadSelectedPrintFile = Boolean(selectedPrintFile.value)
     const hadSelectedImage = Boolean(selectedImageFile.value)
     const allowedMaterials = form.allowedMaterials.split(',').map((item) => item.trim()).filter(Boolean)
+    const saveRecipe = hasRecipeDataForSave()
+    const recipeOriginPayload = buildRecipeOrigin(
+      recipeOrigin.value,
+      form,
+      hasPrintRecipe.value,
+      form.printFileHash,
+      [...manuallyEditedRecipeFields.value]
+    )
     const payload = {
       id: editingId.value || undefined,
       name: form.name.trim(),
@@ -267,18 +466,7 @@ const save = async () => {
       price: form.price,
       weight: form.weight,
       time: `${form.hours}h ${form.minutes}m`,
-      layer: recipeEnabled.value ? form.layer : 0,
-      infill: recipeEnabled.value ? form.infill : 0,
-      dimensions: recipeEnabled.value ? form.dimensions : '',
-      printFileName: recipeEnabled.value ? form.printFileName : '',
-      printFileFormat: recipeEnabled.value ? form.printFileFormat : '',
-      printFileHash: recipeEnabled.value ? form.printFileHash : '',
-      printFileSizeBytes: recipeEnabled.value ? form.printFileSizeBytes : 0,
-      printFileStorageKey: recipeEnabled.value ? form.printFileStorageKey : '',
-      printProfile: recipeEnabled.value ? { layerHeightMm: form.layer, infillPercent: form.infill, nozzleTemperature: form.nozzleTemperature, bedTemperature: form.bedTemperature, support: form.support, scalePercent: form.scalePercent } : {},
-      compatibility: recipeEnabled.value ? { materials: allowedMaterials, nozzleMm: form.nozzleMm } : {},
-      validationStatus: recipeEnabled.value ? form.validationStatus : 'needs_validation',
-      validationMessage: recipeEnabled.value ? form.validationMessage : 'Produto cadastrado sem receita de impressão.',
+      ...buildRecipePayload(saveRecipe, allowedMaterials, recipeOriginPayload),
       filamentId: form.filamentId,
       filament: selectedFilament.value?.name || '',
       filamentColor: selectedFilament.value?.colorHex || '#555b64',
@@ -307,7 +495,6 @@ const save = async () => {
       const upload = await uploadProductPrintFile(productId, selectedPrintFile.value)
       if (upload.product) hydrateForm(upload.product)
       selectedPrintFile.value = null
-      recipeImported.value = true
     }
     if (selectedPrintFile.value) {
       // O upload nao foi concluido; mantenha o arquivo selecionado para nova tentativa.
@@ -490,39 +677,48 @@ onMounted(() => { void subscription.load() })
           <div v-if="!recipeEnabled" class="product-recipe__empty">
             <span><UiIcon name="upload" :size="24" /></span>
             <div><strong>Você pode salvar sem arquivo</strong><p>Adicione 3MF, G-code ou BGCODE agora ou em outro momento.</p></div>
-            <button type="button" class="btn" @click="recipeEnabled = true">Adicionar receita</button>
+            <button type="button" class="btn" @click="enableRecipe">Adicionar receita</button>
           </div>
 
           <div v-else class="product-recipe__content">
+            <p v-if="!hasPrintRecipe && !hasRecipeDataForSave()" class="product-recipe__notice">Nenhum parâmetro foi informado. Cada campo fica marcado como “Não informado” até você preencher manualmente ou anexar um arquivo.</p>
+            <p v-else-if="!hasPrintRecipe" class="product-recipe__notice">Sem arquivo de impressão: os valores preenchidos são manuais e permanecem pendentes. O slicing automático só fica disponível depois de anexar e validar um arquivo.</p>
             <label class="upload-zone">
               <input type="file" accept=".3mf,.gcode,.bgcode" hidden @change="handlePrintFileSelect">
               <span><UiIcon name="upload" :size="28" /><strong>{{ selectedPrintFile?.name || form.printFileName || 'Selecionar arquivo de impressão' }}</strong><small>3MF, G-code ou BGCODE. O arquivo será enviado depois que o produto for criado.</small></span>
             </label>
 
-            <div v-if="recipeImported" class="product-recipe__imported">
+            <div v-if="hasPrintRecipe" class="product-recipe__imported">
               <UiIcon name="check" :size="20" />
               <div>
-                <strong>Dados encontrados no arquivo</strong>
-                <p>Confira os campos abaixo antes de marcar a receita como validada.</p>
-                <span>{{ form.dimensions || 'Dimensões não encontradas' }}</span>
-                <span>Camada {{ form.layer }} mm</span>
-                <span>{{ form.infill }}% de preenchimento</span>
-                <span>Bico {{ form.nozzleMm }} mm</span>
-                <span>{{ form.allowedMaterials || 'Material não identificado' }}</span>
+                <strong>{{ form.printFileHash ? 'Origem e revisão do arquivo' : 'Arquivo selecionado; aguardando envio e extração' }}</strong>
+                <p>{{ form.validationMessage || 'A origem de cada parâmetro é indicada junto ao respectivo campo.' }}</p>
               </div>
             </div>
 
+            <div v-if="hasPrintRecipe && form.printFileFormat === '3mf'" class="field">
+              <label for="print-plate-index">Placa do projeto 3MF <span class="field__optional">{{ form.plateOptions.length > 1 ? 'obrigatória' : 'opcional' }}</span></label>
+              <select v-if="form.plateOptions.length" id="print-plate-index" v-model.number="form.plateIndex">
+                <option v-if="form.plateOptions.length > 1" :value="''">Selecione uma placa</option>
+                <option v-for="plate in form.plateOptions" :key="plate.index" :value="plate.index">{{ plate.index }} · {{ plate.name || `Placa ${plate.index}` }}</option>
+              </select>
+              <input v-else id="print-plate-index" v-model.number="form.plateIndex" type="number" min="1" step="1" placeholder="Índice da placa, se conhecido">
+              <small v-if="form.plateOptions.length > 1">O projeto tem várias placas. Escolha qual placa deve ser fatiada; sem escolha, o fatiamento fica bloqueado.</small>
+              <small v-else-if="form.plateOptions.length === 1">Uma placa foi identificada e será selecionada automaticamente.</small>
+              <small v-else>Não foi possível extrair a lista de placas. Informe o índice apenas se souber qual placa usar; se o Agent encontrar várias saídas sem uma escolha válida, ele bloqueará o início.</small>
+            </div>
+
             <div class="form-grid product-recipe__fields">
-              <div class="field col-4" :class="{ 'field--error': errors.dimensions }"><label>Dimensões (mm) <span class="field__optional">opcional</span></label><input v-model="form.dimensions" placeholder="120 x 80 x 45"><small v-if="errors.dimensions" class="field__error">{{ errors.dimensions }}</small></div>
-              <div class="field col-2" :class="{ 'field--error': errors.layer }"><label>Camada (mm)</label><input v-model.number="form.layer" type="number" step=".01" min="0"><small v-if="errors.layer" class="field__error">{{ errors.layer }}</small></div>
-              <div class="field col-2" :class="{ 'field--error': errors.infill }"><label>Preenchimento (%)</label><input v-model.number="form.infill" type="number" min="0" max="100"><small v-if="errors.infill" class="field__error">{{ errors.infill }}</small></div>
-              <div class="field col-2" :class="{ 'field--error': errors.nozzleMm }"><label>Bico (mm)</label><input v-model.number="form.nozzleMm" type="number" step=".1" min="0"><small v-if="errors.nozzleMm" class="field__error">{{ errors.nozzleMm }}</small></div>
-              <div class="field col-2"><label>Escala (%)</label><input v-model.number="form.scalePercent" type="number" min="1"></div>
-              <div class="field col-3"><label>Temperatura do bico (°C)</label><input v-model.number="form.nozzleTemperature" type="number" min="0"></div>
-              <div class="field col-3"><label>Temperatura da mesa (°C)</label><input v-model.number="form.bedTemperature" type="number" min="0"></div>
-              <div class="field col-3"><label>Materiais compatíveis</label><input v-model="form.allowedMaterials" placeholder="PLA, PETG"></div>
+              <div class="field col-4" :class="{ 'field--error': errors.dimensions }"><label>Dimensões (mm) <span class="field__optional">opcional</span><small class="product-recipe__origin">{{ recipeFieldLabel('dimensions', form.dimensions) }}</small></label><input v-model="form.dimensions" placeholder="120 x 80 x 45" @input="markRecipeFieldManual('dimensions')"><small v-if="errors.dimensions" class="field__error">{{ errors.dimensions }}</small></div>
+              <div class="field col-2" :class="{ 'field--error': errors.layer }"><label>Camada (mm)<small class="product-recipe__origin">{{ recipeFieldLabel('layerHeightMm', form.layer) }}</small></label><input v-model.number="form.layer" type="number" step=".01" min="0" @input="markRecipeFieldManual('layerHeightMm')"><small v-if="errors.layer" class="field__error">{{ errors.layer }}</small></div>
+              <div class="field col-2" :class="{ 'field--error': errors.infill }"><label>Preenchimento (%)<small class="product-recipe__origin">{{ recipeFieldLabel('infillPercent', form.infill) }}</small></label><input v-model.number="form.infill" type="number" min="0" max="100" @input="markRecipeFieldManual('infillPercent')"><small v-if="errors.infill" class="field__error">{{ errors.infill }}</small></div>
+              <div class="field col-2" :class="{ 'field--error': errors.nozzleMm }"><label>Bico (mm)<small class="product-recipe__origin">{{ recipeFieldLabel('nozzleMm', form.nozzleMm) }}</small></label><input v-model.number="form.nozzleMm" type="number" step=".1" min="0" @input="markRecipeFieldManual('nozzleMm')"><small v-if="errors.nozzleMm" class="field__error">{{ errors.nozzleMm }}</small></div>
+              <div class="field col-2"><label>Escala (%)<small class="product-recipe__origin">{{ recipeFieldLabel('scalePercent', form.scalePercent) }}</small></label><input v-model.number="form.scalePercent" type="number" min="1" @input="markRecipeFieldManual('scalePercent')"></div>
+              <div class="field col-3"><label>Temperatura do bico (°C)<small class="product-recipe__origin">{{ recipeFieldLabel('nozzleTemperature', form.nozzleTemperature) }}</small></label><input v-model.number="form.nozzleTemperature" type="number" min="0" @input="markRecipeFieldManual('nozzleTemperature')"></div>
+              <div class="field col-3"><label>Temperatura da mesa (°C)<small class="product-recipe__origin">{{ recipeFieldLabel('bedTemperature', form.bedTemperature) }}</small></label><input v-model.number="form.bedTemperature" type="number" min="0" @input="markRecipeFieldManual('bedTemperature')"></div>
+              <div class="field col-3"><label>Materiais compatíveis<small class="product-recipe__origin">{{ recipeFieldLabel('materials', form.allowedMaterials) }}</small></label><input v-model="form.allowedMaterials" placeholder="PLA, PETG" @input="markRecipeFieldManual('materials')"></div>
               <div class="field col-3" :class="{ 'field--error': errors.validationStatus }"><label>Status da receita</label><select v-model="form.validationStatus"><option value="needs_validation">Pendente</option><option value="validated">Validada</option><option value="blocked">Bloqueada</option></select><small v-if="errors.validationStatus" class="field__error">{{ errors.validationStatus }}</small></div>
-              <div class="field col-4"><label>Usar suporte</label><div class="switch-row"><span>{{ form.support ? 'Ativado' : 'Desativado' }}</span><button type="button" class="switch" :class="{ active: form.support }" @click="form.support = !form.support" /></div></div>
+              <div class="field col-4"><label>Usar suporte<small class="product-recipe__origin">{{ recipeFieldLabel('support', form.support) }}</small></label><select :value="form.support == null ? '' : String(form.support)" @change="form.support = ($event.target as HTMLSelectElement).value === '' ? null : ($event.target as HTMLSelectElement).value === 'true'; markRecipeFieldManual('support')"><option value="">Não identificado — escolha</option><option value="true">Ativado</option><option value="false">Desativado</option></select></div>
               <div class="field col-8"><label>Observação da validação</label><input v-model="form.validationMessage" placeholder="Ex.: Perfil conferido no slicer"></div>
             </div>
           </div>
@@ -655,7 +851,8 @@ onMounted(() => { void subscription.load() })
 .product-recipe__imported strong, .product-recipe__imported p { flex-basis: 100%; }
 .product-recipe__imported strong { color: #11603e; font-size: 12px; }
 .product-recipe__imported p { margin: 2px 0 5px; color: #527062; font-size: 10px; }
-.product-recipe__imported span { border-radius: 999px; padding: 5px 8px; background: #fff; color: #496257; font-size: 9px; }
+.product-recipe__origin { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; font-weight: 500; line-height: 1.35; }
+.product-recipe__notice { margin: 0; border: 1px solid #ead5a6; border-radius: 10px; padding: 10px 12px; background: #fff9e8; color: #76591b; font-size: 11px; line-height: 1.5; }
 .product-summary__identity :deep(.product-thumb) { flex: 0 0 72px; border-radius: 11px; background: #eef2f7; }
 
 @media (max-width: 760px) {

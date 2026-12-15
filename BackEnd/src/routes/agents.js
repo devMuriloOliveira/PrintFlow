@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 
 import {
   query,
@@ -19,6 +20,8 @@ import {
 } from './auth.js'
 
 import {
+  createPrintCompatibilityTarget,
+  resolvePrintProfileForSlicing,
   validatePrintCompatibility
 } from '../services/printValidation.js'
 
@@ -49,7 +52,8 @@ import {
 } from '../services/agentRealtime.js'
 
 import { normalizeAgentMetrics, recordProductionJobMetrics } from '../services/productionJobMetrics.js'
-import { recordProductionJobSlicingArtifact } from '../services/productionJobSlicing.js'
+import { recordProductionJobSlicingArtifact, resolvePrintProfileForSlicedArtifact } from '../services/productionJobSlicing.js'
+import { ensureFulfillmentPrintJobMaterial } from '../services/productionInventory.js'
 import { syncAgentPrinterHeartbeat } from '../services/agentPrinterHeartbeat.js'
 import { normalizeAgentRuntimeHealth } from '../services/agentRuntimeHealth.js'
 import { normalizeAgentCommandProgress } from '../services/agentCommandProgress.js'
@@ -547,6 +551,9 @@ export const handleAgentPair =
             secret_rotated_at =
               now(),
 
+            runtime_health =
+              agents.runtime_health #- '{capabilities,reconcilePrintStart}',
+
             pending_secret_hash =
               null,
 
@@ -884,7 +891,8 @@ export const handleAgentHeartbeat =
                 else architecture
               end,
             runtime_health =
-              coalesce($6::jsonb, runtime_health),
+              coalesce($6::jsonb || jsonb_build_object('recordedAtMs', floor(extract(epoch from clock_timestamp()) * 1000)::bigint),
+                runtime_health #- '{capabilities,reconcilePrintStart}'),
             last_seen_at =
               now(),
 
@@ -1057,6 +1065,7 @@ export const handleAgentCredentialRotateConfirm = async (req, res) => {
          pending_credential_version = null,
          pending_secret_expires_at = null,
          secret_rotated_at = now(),
+         runtime_health = runtime_health #- '{capabilities,reconcilePrintStart}',
          updated_at = now()
      where id = $1 and tenant_id = $2 and pending_secret_hash = $3
        and pending_secret_expires_at > now()
@@ -1820,7 +1829,12 @@ export const handleAgentCommandsPending =
         update agent_commands
         set
           status = 'failed',
-          result = $3::jsonb,
+          result = case when command = 'start_print' then $3::jsonb || jsonb_build_object(
+            'code', 'PRINT_START_UNCONFIRMED',
+            'result', jsonb_build_object('startConfirmation', 'unconfirmed')
+          ) when command = 'reconcile_print_start' then $3::jsonb || jsonb_build_object(
+            'code', 'RECONCILIATION_LEASE_EXPIRED', 'reconciliationCommandId', id::text
+          ) else $3::jsonb end,
           payload = case
             when command = 'connect_printer'
               then jsonb_set(coalesce(payload, '{}'::jsonb), '{options}', '{}'::jsonb, true)
@@ -2597,6 +2611,10 @@ const updateAgentPrinterFromCommand =
 // ATUALIZAR FILA DE IMPRESSAO A PARTIR DO COMANDO
 // ======================================================
 
+const isPrintStartUnconfirmed = (command) =>
+  command.command === 'start_print' &&
+  command.result?.result?.startConfirmation === 'unconfirmed'
+
 const updatePrintJobFromCommand =
   async (
     agent,
@@ -2677,6 +2695,8 @@ const updatePrintJobFromCommand =
             ? 'printing'
             : 'cancelled'
 
+      // A printer control acknowledgment does not identify which print began.
+      // Keep unresolved starts for the start/metrics reconciliation path.
       await tenantQuery(
         agent.tenant_id,
         `
@@ -2698,7 +2718,7 @@ const updatePrintJobFromCommand =
             updated_at = now()
           where tenant_id = $1
             and agent_printer_id = $2
-            and status in ('starting', 'printing', 'paused')
+            and status in ('printing', 'paused')
         `,
         [
           agent.tenant_id,
@@ -2710,7 +2730,11 @@ const updatePrintJobFromCommand =
       return
     }
 
-    await tenantQuery(
+    if (commandSucceeded && isPrintStartUnconfirmed(command)) {
+      return
+    }
+
+    return tenantQuery(
       agent.tenant_id,
       `
         update print_jobs
@@ -2751,6 +2775,7 @@ const updatePrintJobFromCommand =
           updated_at = now()
         where tenant_id = $1
           and id = $2
+          and status not in ('completed', 'cancelled', 'failed')
       `,
       [
         agent.tenant_id,
@@ -3029,6 +3054,121 @@ export const handleAgentPrintFileGet =
 // AGENT FINALIZA COMANDO
 // ======================================================
 
+const completePrintStartReconciliation = async (agent, candidate, body) => {
+  const conflict = message => Object.assign(new Error(message), { statusCode: 409 })
+  const validId = value => typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) &&
+    BigInt(value).toString() === value && BigInt(value) <= 9223372036854775807n
+  const payload = candidate.payload
+  if (!payload || payload.schemaVersion !== 1 || payload.tenantId !== agent.tenant_id ||
+      payload.agentId !== String(agent.id) ||
+      ![payload.agentId, payload.agentPrinterId, payload.printJobId, payload.startCommandId].every(validId) ||
+      typeof payload.requestedByUserId !== 'string' || !payload.requestedByUserId.trim() || payload.requestedByUserId.length > 120 ||
+      payload.requestedByUserId !== String(candidate.requested_by_user_id) || payload.outcome !== 'verified_stopped' ||
+      typeof payload.reason !== 'string' || payload.reason !== payload.reason.trim() || payload.reason.length < 10 || payload.reason.length > 1000 ||
+      typeof payload.requestedAt !== 'string' || !Number.isFinite(Date.parse(payload.requestedAt))) {
+    throw conflict('Identidade da reconciliacao invalida.')
+  }
+  const result = body.result
+  const evidence = result?.result
+  if (typeof body.success !== 'boolean' || !result || typeof result !== 'object' || Array.isArray(result) ||
+      result.success !== body.success || result.code === 'RECONCILIATION_LEASE_EXPIRED' || (body.success && (
+        result.code !== 'PRINT_START_RECONCILED' || evidence?.reconciled !== true ||
+        typeof evidence.alreadyResolved !== 'boolean' || evidence.outcome !== payload.outcome ||
+        evidence.printJobId !== payload.printJobId || evidence.startCommandId !== payload.startCommandId ||
+        evidence.agentPrinterId !== payload.agentPrinterId
+      )) || (!body.success && (result.code === 'PRINT_START_RECONCILED' || evidence?.reconciled === true))) {
+    throw conflict('Resultado da reconciliacao divergente da solicitacao.')
+  }
+  return withTenant(agent.tenant_id, async client => {
+    // Lock the job before this reconciliation command, matching request creation.
+    // Do not lock a start_print here: the watchdog locks starts before jobs.
+    const jobs = await client.query(
+      `select j.id, j.status, j.agent_printer_id
+         from print_jobs j
+         join agent_printers ap on ap.tenant_id = j.tenant_id and ap.id = $4
+        where j.tenant_id = $1 and j.id = $2 and ap.agent_id = $3
+        for update of j`,
+      [agent.tenant_id, payload.printJobId, agent.id, payload.agentPrinterId]
+    )
+    if (!jobs.rowCount) throw Object.assign(new Error('Registro nao encontrado'), { statusCode: 404 })
+    const locked = await client.query(
+      `select id, agent_id, command, payload, status, result, requested_by_user_id, completed_at
+         from agent_commands
+        where id = $1 and agent_id = $2 and tenant_id = $3 and command = 'reconcile_print_start'
+        for update`,
+      [candidate.id, agent.id, agent.tenant_id]
+    )
+    const command = locked.rows[0]
+    if (!command || !isDeepStrictEqual(command.payload, payload) ||
+        String(command.requested_by_user_id) !== payload.requestedByUserId) {
+      throw conflict('Solicitacao de reconciliacao foi alterada.')
+    }
+    const leaseTimeout = {
+      success: false, error: 'O Agent nao concluiu o comando dentro do tempo esperado.',
+      code: 'RECONCILIATION_LEASE_EXPIRED', reconciliationCommandId: String(command.id)
+    }
+    const expiredLease = command.status === 'failed' && isDeepStrictEqual(command.result, leaseTimeout)
+    if (['completed', 'failed'].includes(command.status) && !expiredLease) {
+      const replayResult = value => value?.success === true
+        ? { ...value, result: { ...value.result, alreadyResolved: false } }
+        : value
+      if (command.status !== (body.success ? 'completed' : 'failed') ||
+          !isDeepStrictEqual(replayResult(command.result), replayResult(result))) {
+        throw conflict('Conclusao ja registrada com resultado diferente.')
+      }
+      return command
+    }
+    if (command.status !== 'running' && !expiredLease) throw conflict('Reconciliacao nao esta em execucao.')
+    if (body.success || expiredLease) {
+      const starts = await client.query(
+        `select id, agent_id, payload, status, result
+           from agent_commands
+          where tenant_id = $1 and command = 'start_print'
+            and coalesce(nullif(payload->>'printJobId', ''), payload->'job'->>'id') = $2::text
+          order by id desc limit 1`,
+        [agent.tenant_id, payload.printJobId]
+      )
+      const start = starts.rows[0]
+      if (jobs.rows[0].status !== 'starting' || String(jobs.rows[0].agent_printer_id) !== payload.agentPrinterId ||
+          !start || String(start.id) !== payload.startCommandId || String(start.agent_id) !== payload.agentId ||
+          String(start.payload?.printJobId || start.payload?.job?.id || '') !== payload.printJobId ||
+          String(start.payload?.agentPrinterId || '') !== payload.agentPrinterId || start.status !== 'completed' ||
+          start.result?.success === false || start.result?.result?.success === false ||
+          start.result?.result?.startConfirmation !== 'unconfirmed') {
+        throw conflict('Tentativa de inicio vigente nao e elegivel para esta reconciliacao.')
+      }
+      const resolved = await client.query(
+        `select id from agent_commands completed_reconciliation
+          where tenant_id = $1 and command = 'reconcile_print_start' and status = 'completed'
+            and id <> $2 and payload->>'printJobId' = $3::text and payload->>'startCommandId' = $4::text
+          limit 1`,
+        [agent.tenant_id, command.id, payload.printJobId, payload.startCommandId]
+      )
+      if (resolved.rowCount) throw conflict('Esta tentativa ja possui outra reconciliacao concluida.')
+    }
+    const updated = await client.query(
+      `update agent_commands
+          set status = $1, result = $2::jsonb, completed_at = now(), lease_expires_at = null
+        where id = $3 and agent_id = $4 and tenant_id = $5
+          and command = 'reconcile_print_start'
+          and (status = 'running' or (status = 'failed' and result = $6::jsonb))
+        returning id, command, status, result, completed_at`,
+      [body.success ? 'completed' : 'failed', JSON.stringify(result), command.id, agent.id, agent.tenant_id, JSON.stringify(leaseTimeout)]
+    )
+    if (!updated.rowCount) throw conflict('Reconciliacao deixou de estar em execucao.')
+    await writeAuditEvent(agent.tenant_id, {
+      action: body.success ? 'print_job.start_reconciled' : 'agent.command.failed',
+      actorType: 'agent', actorId: String(agent.id), entityType: 'print_job', entityId: payload.printJobId,
+      details: { command: 'reconcile_print_start', reconciliationCommandId: String(command.id),
+        startCommandId: payload.startCommandId, agentPrinterId: payload.agentPrinterId,
+        outcome: payload.outcome, requestedByUserId: payload.requestedByUserId, success: body.success }
+    }, client)
+    // verified_stopped closes only a local safety interlock. It neither proves
+    // that nothing printed nor authorizes inventory, metrics or job transitions.
+    return updated.rows[0]
+  })
+}
+
 export const handleAgentCommandComplete =
   async (
     req,
@@ -3188,6 +3328,7 @@ export const handleAgentCommandComplete =
             and agent_id = $4
             and tenant_id = $5
             and status = 'running'
+            and command <> 'reconcile_print_start'
 
           returning
             id,
@@ -3230,6 +3371,8 @@ export const handleAgentCommandComplete =
             select
               id,
               command,
+              payload,
+              requested_by_user_id,
               status,
               result,
               completed_at
@@ -3237,7 +3380,7 @@ export const handleAgentCommandComplete =
             where id = $1
               and agent_id = $2
               and tenant_id = $3
-              and status in ('completed', 'failed')
+              and status in ('running', 'completed', 'failed')
             limit 1
           `,
           [
@@ -3247,10 +3390,19 @@ export const handleAgentCommandComplete =
           ]
         )
 
-      const existing =
+      let existing =
         existingResult.rows[0]
 
-      if (existing) {
+      if (existing?.command === 'reconcile_print_start') {
+        try {
+          existing = await completePrintStartReconciliation(agent, existing, body)
+        } catch (error) {
+          if ([404, 409].includes(error.statusCode)) return sendJson(res, error.statusCode, { error: error.message })
+          throw error
+        }
+      }
+
+      if (existing && ['completed', 'failed'].includes(existing.status)) {
         return sendJson(
           res,
           200,
@@ -3338,8 +3490,9 @@ try {
   )
 }
 
+let printJobUpdate
 try {
-  await updatePrintJobFromCommand(
+  printJobUpdate = await updatePrintJobFromCommand(
     agent,
     command
   )
@@ -3372,7 +3525,7 @@ try {
       entityType: printJobId ? 'print_job' : 'agent_command', entityId: printJobId || String(command.id),
       dedupeKey: `command-failed:${command.id}`
     })
-  } else if (command.command === 'start_print') {
+  } else if (command.command === 'start_print' && !isPrintStartUnconfirmed(command) && (!printJobId || printJobUpdate?.rowCount > 0)) {
     await writeOperationalNotification(agent.tenant_id, {
       type: 'print.started', severity: 'success', title: 'Impressao iniciada',
       message: 'O Agent confirmou o inicio da impressao.',
@@ -4541,20 +4694,27 @@ export const handleAgentPrinterControlCreate =
         return sendJson(res, 400, { error: 'Preparar G-code requer um arquivo fonte 3MF.' })
       }
 
+      let slicingPrintProfile = null
+      if (action === 'slice') {
+        try {
+          slicingPrintProfile = resolvePrintProfileForSlicing(storedJob)
+        } catch (error) {
+          return sendJson(res, 400, { error: error instanceof Error ? error.message : 'Receita de fatiamento invalida.' })
+        }
+      }
+
       const validation =
         validatePrintCompatibility(
           {
             product: {
-              ...storedJob,
-              print_file_format:
-                storedJob.print_file_format,
+              ...createPrintCompatibilityTarget(storedJob, action),
               validation_status:
                 storedJob.validation_status,
               compatibility:
                 storedJob.compatibility ||
                 {},
               print_profile:
-                storedJob.print_profile ||
+                slicingPrintProfile || storedJob.print_profile ||
                 {}
             },
 
@@ -4697,8 +4857,13 @@ export const handleAgentPrinterControlCreate =
           : null,
 
         printProfile:
-          storedJob.print_profile ||
-          {},
+          action === 'slice'
+            ? slicingPrintProfile
+            : resolvePrintProfileForSlicedArtifact(storedJob.print_profile, Boolean(storedJob.slicing_artifact_storage_key), storedJob.slicer_profile_id),
+
+        filamentMaterial:
+          storedJob.filament_material ||
+          '',
 
         compatibility:
           storedJob.compatibility ||
@@ -4748,6 +4913,13 @@ export const handleAgentPrinterControlCreate =
               storedPrinter.port
             )
           : undefined
+    }
+
+    if (action === 'slice') {
+      const nozzleMm = Number(storedJob?.printer_nozzle_mm)
+      if (Number.isFinite(nozzleMm) && nozzleMm > 0) {
+        printer.nozzleMm = nozzleMm
+      }
     }
 
     // ==================================================
@@ -4847,6 +5019,10 @@ export const handleAgentPrinterControlCreate =
               action ===
               'start'
             ) {
+              if (printJobId) {
+                await ensureFulfillmentPrintJobMaterial({ client, tenantId: user.tenantId, printJobId })
+              }
+
               const reserveResult =
                 await client.query(
                   `

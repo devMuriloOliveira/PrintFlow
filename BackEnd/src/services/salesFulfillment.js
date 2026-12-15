@@ -15,8 +15,10 @@ const sourceColumn = (sourceType) => {
 }
 
 export const productUnitsPerRun = (product = {}) => {
-  const value = Math.floor(Number(product?.cost_breakdown?.unitsPerRun ?? product?.cost_breakdown?.batchQuantity ?? 1))
-  return Number.isInteger(value) && value > 0 ? Math.min(value, 1000) : 1
+  const raw = Number(product?.cost_breakdown?.unitsPerRun ?? product?.cost_breakdown?.batchQuantity ?? 1)
+  if (raw > 2147483647) return null
+  const value = Math.floor(raw)
+  return Number.isInteger(value) && value > 0 ? value : 1
 }
 
 export const createSalesFulfillmentPlan = async ({ client, tenantId, sourceType, sourceId, productId, requestedQuantity, title = '', notes = '', awaitingConfirmation = false }) => {
@@ -44,6 +46,23 @@ export const createSalesFulfillmentPlan = async ({ client, tenantId, sourceType,
   const ready = Math.max(0, Number(row.quantity) - Number(row.reserved_quantity))
   const reserved = Math.min(requested, ready)
   const production = requested - reserved
+
+  if (production > 0 && productUnitsPerRun(row) === null) {
+    await client.query('savepoint invalid_batch_notification')
+    try {
+      await writeOperationalNotification(tenantId, {
+        type: 'production.invalid_batch_size', severity: 'warning', title: 'Venda aguardando revisão do lote',
+        message: `O rendimento cadastrado para ${row.name || `#${productId}`} excede o limite suportado. Revise o produto antes de programar a produção.`,
+        entityType: 'products', entityId: String(productId), dedupeKey: `production-invalid-batch:${sourceType}:${sourceId}`
+      }, client)
+      await client.query('release savepoint invalid_batch_notification')
+    } catch (error) {
+      await client.query('rollback to savepoint invalid_batch_notification')
+      await client.query('release savepoint invalid_batch_notification')
+      console.warn('Falha ao registrar rendimento de lote invalido', { code: error?.code || 'unknown' })
+    }
+    return { plan: null, productionJobId: null, productionJobIds: [], exception: 'invalid_batch_size' }
+  }
 
   if (reserved) {
     await client.query(
@@ -113,6 +132,7 @@ export const createSalesFulfillmentPlan = async ({ client, tenantId, sourceType,
     try {
       await reserveProductionMaterial({ client, tenantId, printJobId: job.rows[0].id, productId, quantity: unitsPerRun })
     } catch (error) {
+      if (error?.code !== 'PRODUCTION_MATERIAL_INSUFFICIENT') throw error
       reservationFailed = true
     }
   }

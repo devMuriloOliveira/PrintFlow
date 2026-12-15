@@ -31,8 +31,8 @@ const periodDate = computed(() => {
       : subscription.value?.currentPeriodEnd
   return value ? new Date(value).toLocaleDateString('pt-BR') : 'Não informado'
 })
-const proBenefits = ['Automação com Fila Agent e fila de impressão', 'Marketplaces e relatórios avançados', 'Equipe com até 8 pessoas', 'Operação sem os limites do plano FREE']
-const freeBenefits = ['Clientes, produtos e pedidos manuais', '1 impressora manual e gestão de filamentos', 'Metas e operação básica dentro dos limites', 'Sem Agent, marketplaces e relatórios avançados']
+const proBenefits = ['Automação com Fila Agent e fila de impressão', 'Marketplaces e exportação de relatórios', 'Equipe com até 8 pessoas', 'Operação sem os limites do plano FREE']
+const freeBenefits = ['Clientes, produtos e pedidos manuais', '1 impressora manual e gestão de filamentos', 'Metas e operação básica dentro dos limites', 'Consulta de relatórios; exportação no PRO']
 
 const upgradeRequested = computed(() => String(route.query.upgrade || '') === '1')
 
@@ -121,7 +121,7 @@ const profileSections = [
     </section>
 
     <section class="profile-billing-card">
-      <div v-if="upgradeRequested && !hasManagedSubscription" class="profile-upgrade-banner"><UiIcon name="lock" :size="18" /><div><strong>Desbloqueie mais do Filamind</strong><span>Ative automação, marketplaces, relatórios avançados e equipe no PRO.</span></div></div>
+      <div v-if="upgradeRequested && !hasManagedSubscription" class="profile-upgrade-banner"><UiIcon name="lock" :size="18" /><div><strong>Desbloqueie mais do Filamind</strong><span>Ative automação, marketplaces, exportação de relatórios e equipe no PRO.</span></div></div>
       <div class="profile-billing-card__head"><span class="profile-section-card__icon"><UiIcon name="wallet" /></span><div><h2>Planos Filamind</h2><p>FREE para operação manual; PRO mensal para conectar e automatizar a produção.</p></div></div>
       <section v-if="isFree && planUsage.length" class="plan-usage" aria-label="Uso dos limites do plano FREE">
         <div class="plan-usage__head"><div><strong>Uso do plano FREE</strong><small>Acompanhe os limites antes de cadastrar. Ao atingi-los, o cadastro correspondente é bloqueado com uma mensagem explicativa.</small></div><NuxtLink v-if="canManageBilling" class="btn" to="/perfil?upgrade=1">Conhecer PRO</NuxtLink></div>

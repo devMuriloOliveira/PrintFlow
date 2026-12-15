@@ -56,7 +56,11 @@ export const reserveProductionMaterial = async ({ client, tenantId, printJobId, 
   const filament = await lockFilament(client, tenantId, usage.filamentId)
   const committed = await otherActiveReservationGrams(client, tenantId, usage.filamentId, printJobId)
   const available = Number(filament.remaining_weight || 0) - committed
-  if (available < usage.grams) throw new Error('Estoque de filamento insuficiente para reservar esta producao.')
+  if (available < usage.grams) {
+    const error = new Error('Estoque de filamento insuficiente para reservar esta producao.')
+    error.code = 'PRODUCTION_MATERIAL_INSUFFICIENT'
+    throw error
+  }
 
   const inserted = await client.query(
     `insert into print_job_material_reservations (tenant_id, print_job_id, filament_id, reserved_grams)
@@ -65,6 +69,91 @@ export const reserveProductionMaterial = async ({ client, tenantId, printJobId, 
     [tenantId, printJobId, usage.filamentId, usage.grams]
   )
   return { reserved: true, reservation: inserted.rows[0] }
+}
+
+export const ensureFulfillmentPrintJobMaterial = async ({ client, tenantId, printJobId }) => {
+  const linkedJob = await client.query(
+    `select fulfillment_plan_id, order_id from print_jobs where tenant_id = $1 and id = $2 limit 1`,
+    [tenantId, printJobId]
+  )
+  if (!linkedJob.rowCount) throw new Error('Trabalho de impressao nao encontrado.')
+  const planId = linkedJob.rows[0].fulfillment_plan_id
+  if (!planId) return { reserved: false, reason: 'not_fulfillment' }
+
+  // Keep the same order -> fulfillment plan -> print job lock order used by
+  // order cancellation, which locks the order before changing its plan/jobs.
+  if (linkedJob.rows[0].order_id) {
+    await client.query(
+      `select id from orders where tenant_id = $1 and id = $2 for update`,
+      [tenantId, linkedJob.rows[0].order_id]
+    )
+  }
+
+  const planResult = await client.query(
+    `select id, status from sales_fulfillment_plans where tenant_id = $1 and id = $2 for update`,
+    [tenantId, planId]
+  )
+  const plan = planResult.rows[0]
+  if (!plan) {
+    const error = new Error('Plano de atendimento da impressao nao encontrado.')
+    error.statusCode = 409
+    throw error
+  }
+  if (['cancelled', 'fulfilled'].includes(String(plan.status || ''))) {
+    const error = new Error('Este atendimento foi cancelado ou concluido e nao pode iniciar a impressao.')
+    error.statusCode = 409
+    throw error
+  }
+
+  const jobResult = await client.query(
+    `select product_id, quantity, fulfillment_plan_id
+       from print_jobs where tenant_id = $1 and id = $2 for update`,
+    [tenantId, printJobId]
+  )
+  const job = jobResult.rows[0]
+  if (!job || String(job.fulfillment_plan_id || '') !== String(planId)) {
+    const error = new Error('O trabalho nao pertence mais a este plano de atendimento.')
+    error.statusCode = 409
+    throw error
+  }
+
+  let reservation
+  try {
+    reservation = await reserveProductionMaterial({
+      client, tenantId, printJobId, productId: job.product_id, quantity: job.quantity
+    })
+  } catch (error) {
+    if (error?.code === 'PRODUCTION_MATERIAL_INSUFFICIENT') error.statusCode = 409
+    throw error
+  }
+
+  if (!reservation.reserved && reservation.reason !== 'recipe_missing') {
+    const error = new Error('A reserva de material deste trabalho nao esta ativa. Verifique o estoque e tente novamente.')
+    error.code = 'PRODUCTION_MATERIAL_NOT_ACTIVE'
+    error.statusCode = 409
+    throw error
+  }
+
+  if (plan.status === 'awaiting_material') {
+    await client.query(
+      `update sales_fulfillment_plans plan
+          set status = 'partial_production', updated_at = now()
+        where plan.tenant_id = $1 and plan.id = $2 and plan.status = 'awaiting_material'
+          and not exists (
+            select 1 from print_jobs pending
+             where pending.tenant_id = plan.tenant_id and pending.fulfillment_plan_id = plan.id
+               and pending.status in ('awaiting_confirmation', 'queued', 'starting', 'printing', 'paused')
+               and not exists (
+                 select 1 from print_job_material_reservations active
+                  where active.tenant_id = pending.tenant_id and active.print_job_id = pending.id
+                    and active.status = 'active'
+               )
+          )`,
+      [tenantId, planId]
+    )
+  }
+
+  return reservation
 }
 
 export const releaseProductionMaterialReservation = async ({ client, tenantId, printJobId, reason = '' }) => {

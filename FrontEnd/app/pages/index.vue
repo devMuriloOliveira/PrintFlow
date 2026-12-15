@@ -154,10 +154,10 @@ onBeforeUnmount(() => { summaryRequest += 1; if (refreshTimer) clearInterval(ref
 
     <div v-if="showFinancials" class="metrics-grid metrics-grid--5">
       <MetricCard label="Faturamento do período" :value="formatCurrency(totals.revenue)" icon="trend" :note="periodLabel" color="blue" :points="monthlyRevenue" />
-      <MetricCard label="Custos e despesas do período" :value="formatCurrency(totals.expenseTotal)" icon="receipt" :note="`${periodLabel} · inclui custos atuais estimados`" color="red" negative :show-sparkline="false" />
-      <MetricCard label="Lucro das vendas" :value="formatCurrency(totals.profit)" icon="money" :note="`${periodLabel} · sem despesas manuais`" :change="`Margem ${percent(totals.margin)}`" color="green" :show-sparkline="false" />
-      <MetricCard label="Pedidos do período" :value="formatNumber(totals.orderCount)" icon="bag" :note="periodLabel" color="purple" :show-sparkline="false" />
-      <MetricCard label="Ticket Médio" :value="formatCurrency(totals.ticket)" icon="tag" :note="periodLabel" color="orange" :show-sparkline="false" />
+      <MetricCard label="Custos e despesas do período" :value="formatCurrency(totals.expenseTotal)" icon="receipt" :note="`${periodLabel} · inclui custos atuais estimados`" color="red" negative :points="summary.monthlyExpenseTotal" :show-sparkline="Array.isArray(summary.monthlyExpenseTotal)" />
+      <MetricCard label="Lucro das vendas" :value="formatCurrency(totals.profit)" icon="money" :note="`${periodLabel} · sem despesas manuais`" :change="`Margem ${percent(totals.margin)}`" color="green" :points="summary.monthlyProfit" :show-sparkline="Array.isArray(summary.monthlyProfit)" />
+      <MetricCard label="Pedidos do período" :value="formatNumber(totals.orderCount)" icon="bag" :note="periodLabel" color="purple" :points="summary.monthlyOrderCount" :show-sparkline="Array.isArray(summary.monthlyOrderCount)" />
+      <MetricCard label="Ticket Médio" :value="formatCurrency(totals.ticket)" icon="tag" :note="periodLabel" color="orange" :points="summary.monthlyTicket" :show-sparkline="Array.isArray(summary.monthlyTicket)" />
     </div>
 
     <div v-if="hasSummary" class="operational-board">

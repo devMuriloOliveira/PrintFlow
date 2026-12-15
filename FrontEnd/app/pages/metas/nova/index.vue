@@ -4,6 +4,7 @@ import { navigateTo } from '#app'
 
 const { goals, createItem, updateItem } = useAppData()
 const { notify } = useUi()
+const subscription = useSubscriptionAccess()
 const route = useRoute()
 const saving = ref(false)
 const goalTypes = [
@@ -95,6 +96,10 @@ const save = async () => {
     notify(isEditing.value ? 'Meta atualizada com sucesso.' : 'Meta cadastrada com sucesso.')
     navigateTo('/metas')
   } catch (error: any) {
+    if (await subscription.refreshAfterLimitError(error)) {
+      notify('Limite de metas do plano FREE atingido.', 'info')
+      return
+    }
     notify(error?.data?.error || error?.message || 'Não foi possível salvar a meta.', 'info')
   } finally {
     saving.value = false
@@ -112,6 +117,8 @@ const cancel = () => {
     <header class="goal-editor__hero">
       <span><UiIcon name="target" :size="22" /></span><div><small>PLANEJAMENTO DE RESULTADOS</small><h1>{{ isEditing ? 'Revisar objetivo' : duplicateId ? 'Replicar uma meta' : 'Definir nova meta' }}</h1><p>Escolha um indicador, um resultado desejado e o prazo para alcançá-lo.</p></div>
     </header>
+
+    <PlanLimitNotice v-if="!isEditing" resource="goals" label="metas" remaining-text="As metas existentes continuam disponíveis para acompanhamento e edição." />
 
     <div class="goal-editor__layout">
       <form class="goal-editor__form" @submit.prevent="save">

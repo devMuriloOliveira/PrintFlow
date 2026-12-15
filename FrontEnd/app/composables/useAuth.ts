@@ -17,7 +17,11 @@ type AuthResponse = {
   verificationRequired?: boolean
   mfaRequired?: boolean
   challengeToken?: string
+  recoveryCodeUsed?: boolean
+  mfaReset?: boolean
 }
+
+export type MfaRecoveryStatus = { remaining: number; expiresAt: string | null }
 
 export type AuthSession = { sessionId: string; createdAt: string; expiresAt: string; lastSeenAt: string; deviceLabel: string; ipMasked: string }
 
@@ -102,16 +106,19 @@ export const useAuth = () => {
     return session.user
   }
 
-  const completeMfaLogin = async (challengeToken: string, code: string) => {
-    const session = await $fetch<AuthResponse>(apiUrl('/api/auth/mfa/login'), { method: 'POST', body: { challengeToken, code }, credentials: 'include' })
+  const completeMfaLogin = async (challengeToken: string, code: string, recoveryCode = '', resetMfa = false) => {
+    const body = recoveryCode ? { challengeToken, recoveryCode, ...(resetMfa ? { resetMfa: true } : {}) } : { challengeToken, code }
+    const session = await $fetch<AuthResponse>(apiUrl('/api/auth/mfa/login'), { method: 'POST', body, credentials: 'include' })
     setSession(session)
-    return session.user
+    tenantDeletionCancelled.value = Boolean(session.deletionCancelled)
+    return { user: session.user, mfaReset: Boolean(session.mfaReset) }
   }
 
-  const setupMfa = () => $fetch<{ secret: string; otpauthUri: string }>(apiUrl('/api/auth/mfa/setup'), { headers: authHeaders.value })
-  const mfaStatus = () => $fetch<{ enabled: boolean }>(apiUrl('/api/auth/mfa/status'), { headers: authHeaders.value })
+  const setupMfa = () => $fetch<{ secret: string; otpauthUri: string }>(apiUrl('/api/auth/mfa/setup'), { method: 'POST', headers: authHeaders.value })
+  const mfaStatus = () => $fetch<{ enabled: boolean; recoveryCodes?: MfaRecoveryStatus }>(apiUrl('/api/auth/mfa/status'), { headers: authHeaders.value })
   const enableMfa = (secret: string, code: string) => $fetch(apiUrl('/api/auth/mfa/enable'), { method: 'POST', headers: authHeaders.value, body: { secret, code } })
-  const disableMfa = (currentPassword: string) => $fetch(apiUrl('/api/auth/mfa/disable'), { method: 'POST', headers: authHeaders.value, body: { currentPassword } })
+  const disableMfa = (currentPassword: string, code: string, recoveryCode = '') => $fetch(apiUrl('/api/auth/mfa/disable'), { method: 'POST', headers: authHeaders.value, body: { currentPassword, code, ...(recoveryCode ? { recoveryCode } : {}) } })
+  const generateMfaRecoveryCodes = (code: string) => $fetch<MfaRecoveryStatus & { codes: string[] }>(apiUrl('/api/auth/mfa/recovery-codes'), { method: 'POST', headers: authHeaders.value, body: { code } })
 
   const restore = async () => {
     if (!process.client) return
@@ -155,8 +162,9 @@ export const useAuth = () => {
     const session = await $fetch<AuthResponse & { googleSignupRequired?: boolean; profile?: { name: string; email: string } }>(apiUrl('/api/auth/google'), {
       method: 'POST', body: { credential, ...payload }, credentials: 'include'
     })
+    if (session.mfaRequired) return { mfaRequired: true, challengeToken: session.challengeToken || '', requiresCompanyProfile: false }
     setSession(session)
-    return { user: session.user, requiresCompanyProfile: Boolean(session.requiresCompanyProfile) }
+    return { mfaRequired: false, challengeToken: '', user: session.user, requiresCompanyProfile: Boolean(session.requiresCompanyProfile) }
   }
 
   const register = async (payload: { name: string; email: string; password: string; company: string; document?: string }) => {
@@ -168,6 +176,10 @@ export const useAuth = () => {
     if (session.accessToken || session.token) setSession(session)
     return session
   }
+
+  const resendEmailVerification = (email: string) => $fetch<{ message: string }>(apiUrl('/api/auth/verify-email/resend'), {
+    method: 'POST', body: { email }
+  })
 
   const acceptInvitation = async (payload: { token: string; name: string; password: string }) => {
     const session = await $fetch<AuthResponse>(apiUrl('/api/auth/invitations/accept'), { method: 'POST', body: payload, credentials: 'include' })
@@ -228,7 +240,9 @@ export const useAuth = () => {
     mfaStatus,
     enableMfa,
     disableMfa,
+    generateMfaRecoveryCodes,
     register,
+    resendEmailVerification,
     acceptInvitation,
     listSessions,
     revokeSession,

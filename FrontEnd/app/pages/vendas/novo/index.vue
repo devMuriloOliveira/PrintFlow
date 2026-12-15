@@ -16,7 +16,6 @@ const form = reactive({
 })
 const editId = computed(() => typeof route.query.id === 'string' ? route.query.id : '')
 const isEditing = computed(() => Boolean(editId.value))
-const monthlyLimitReached = computed(() => !isEditing.value && subscription.isLimitReached('ordersMonthly'))
 const hydrated = ref(false)
 const selectedProduct = computed(() => products.value.find(item => String(item.id || '') === form.productId))
 const net = computed(() => Number(form.gross || 0) - Number(form.fee || 0) - Number(form.shipping || 0))
@@ -88,7 +87,7 @@ const save = async () => {
     const message = error?.data?.error || (error instanceof Error ? error.message : '')
     const limitReached = await subscription.refreshAfterLimitError(error)
     if (limitReached) {
-      notify('Limite do plano FREE atingido. Revise o aviso ou conheça o PRO.', 'info')
+      notify('Limite de pedidos do plano FREE atingido para o mês da data informada.', 'info')
       return
     }
     notify(message || 'Não foi possível salvar a venda.', 'info')
@@ -103,7 +102,7 @@ onMounted(() => { void subscription.load() })
   <div class="sale-editor">
     <div class="breadcrumb"><span>Vendas</span><UiIcon name="chevron" :size="12" /><strong>{{ isEditing ? 'Editar venda' : 'Nova venda' }}</strong></div>
     <PageHeader :title="isEditing ? 'Editar venda' : 'Nova venda'" :subtitle="isEditing ? 'Atualize os dados comerciais sem alterar a etapa operacional.' : 'Registre o pedido e confira o resultado antes de salvar.'" />
-    <PlanLimitNotice v-if="!isEditing" resource="ordersMonthly" label="pedidos deste mês" remaining-text="Pedidos já registrados, produção, envio e histórico continuam disponíveis normalmente." />
+    <PlanLimitNotice v-if="!isEditing && form.date.slice(0, 7) === localToday().slice(0, 7)" resource="ordersMonthly" label="pedidos deste mês" remaining-text="O limite considera o mês da data da venda. Pedidos e histórico existentes continuam disponíveis." />
 
     <div class="sale-editor__layout">
       <form class="sale-editor__form" @submit.prevent="save">
@@ -146,7 +145,7 @@ onMounted(() => { void subscription.load() })
           </div>
         </section>
 
-        <div class="form-actions sale-editor__actions"><NuxtLink class="btn" to="/vendas">Cancelar</NuxtLink><NuxtLink v-if="monthlyLimitReached" class="btn btn--primary" :to="subscription.upgradePath"><UiIcon name="lock" :size="16" />Conhecer o PRO</NuxtLink><button v-else class="btn btn--primary" :disabled="saving"><UiIcon name="check" :size="16" />{{ saving ? 'Salvando...' : isEditing ? 'Salvar alterações' : 'Salvar venda' }}</button></div>
+        <div class="form-actions sale-editor__actions"><NuxtLink class="btn" to="/vendas">Cancelar</NuxtLink><button class="btn btn--primary" :disabled="saving"><UiIcon name="check" :size="16" />{{ saving ? 'Salvando...' : isEditing ? 'Salvar alterações' : 'Salvar venda' }}</button></div>
       </form>
 
       <aside class="sale-summary">

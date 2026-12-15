@@ -4,6 +4,7 @@ const container = ref<HTMLElement | null>(null)
 const width = ref(600)
 const plotWidth = computed(() => Math.max(1, width.value - 64))
 const labelStep = computed(() => Math.max(1, Math.ceil(props.labels.length / Math.max(2, Math.floor(plotWidth.value / 58)))))
+const showLabel = (index: number) => index === props.labels.length - 1 || (index % labelStep.value === 0 && (props.labels.length - 1 - index) / Math.max(props.labels.length - 1, 1) * plotWidth.value >= 40)
 let observer: ResizeObserver | undefined
 onMounted(() => {
   observer = new ResizeObserver(([entry]) => { if (entry && entry.contentRect.width > 0) width.value = entry.contentRect.width })
@@ -31,7 +32,7 @@ const pointX = (index: number) => 32 + (index / Math.max(props.values.length - 1
         <circle :cx="pointX(i)" :cy="Number(points.split(' ')[i].split(',')[1])" r="4" :fill="color" />
       </g>
       <g class="chart-labels">
-        <template v-for="(label, i) in labels" :key="`${label}-${i}`"><text v-if="i % labelStep === 0" :x="32 + (i / Math.max(labels.length - 1, 1)) * plotWidth" y="218" text-anchor="middle">{{ label }}</text></template>
+        <template v-for="(label, i) in labels" :key="`${label}-${i}`"><text v-if="showLabel(i)" :x="32 + (i / Math.max(labels.length - 1, 1)) * plotWidth" y="218" text-anchor="middle">{{ label }}</text></template>
       </g>
     </svg>
   </div>

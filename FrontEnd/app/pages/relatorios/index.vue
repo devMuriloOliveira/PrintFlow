@@ -12,6 +12,9 @@ type ReportFilters = {
 
 const { exportFinancialReport, loadReportSummary } = useAppData()
 const { notify } = useUi()
+const subscription = useSubscriptionAccess()
+const auth = useAuth()
+const exportLocked = computed(() => subscription.isFree.value && subscription.access.value?.features.advancedReports === false)
 const route = useRoute()
 const today = new Date()
 const filters = reactive<ReportFilters>({
@@ -97,7 +100,7 @@ watch(() => [reportSection.value, filters.periodStart, filters.periodEnd, filter
   scheduleReport()
 })
 watch([reportPage, reportPageSize], scheduleReport)
-onMounted(() => void loadReport())
+onMounted(() => { void loadReport(); void subscription.load() })
 onBeforeUnmount(() => { if (reportTimer) clearTimeout(reportTimer); reportRequest += 1 })
 
 const retryReport = () => {
@@ -161,10 +164,16 @@ const exportReport = async () => {
         <small>{{ periodSummary }}</small>
       </div>
       <div class="report-export">
+        <template v-if="exportLocked">
+          <NuxtLink v-if="auth.user.value?.role === 'owner'" class="btn btn--primary" :to="subscription.upgradePath">Exportação no PRO</NuxtLink>
+          <span v-else>Exportação no PRO. Peça ao responsável pela empresa para verificar o plano.</span>
+        </template>
+        <template v-else>
         <label class="report-export__format"><span>Formato</span><select v-model="exportFormat" class="report-export-format" aria-label="Formato da exportação"><option value="xlsx">XLSX</option><option value="csv">CSV</option></select></label>
         <button class="btn btn--primary" :disabled="exporting || invalidPeriod || reportLoading || (showCommercialFilters && Boolean(reportError)) || (!showCommercialFilters && !detailReady)" @click="exportReport">
           <UiIcon name="download" :size="17" />{{ exporting ? 'Gerando arquivo...' : 'Exportar relatório' }}
         </button>
+        </template>
       </div>
     </div>
 

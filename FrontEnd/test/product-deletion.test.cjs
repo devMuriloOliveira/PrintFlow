@@ -16,6 +16,7 @@ function productPage(confirm = true) {
   const requests = []
   const notifications = []
   const confirmations = []
+  const subscriptionRefreshes = []
   const context = {
     ...vue,
     onMounted: () => {},
@@ -26,13 +27,13 @@ function productPage(confirm = true) {
     useBusinessMetrics: () => ({}),
     useUi: () => ({ notify: (...args) => notifications.push(args) }),
     useRouter: () => ({}),
-    useSubscriptionAccess: () => ({}),
+    useSubscriptionAccess: () => ({ load: async force => { subscriptionRefreshes.push(force) } }),
     formatNumber: value => String(value),
     formatCurrency: value => String(value),
     window: { confirm: message => { confirmations.push(message); return confirm } }
   }
   vm.runInNewContext(code, context)
-  return { page: context.page, requests, notifications, confirmations }
+  return { page: context.page, requests, notifications, confirmations, subscriptionRefreshes }
 }
 
 test('exclusão exige confirmação e produto identificado', async () => {
@@ -45,7 +46,7 @@ test('exclusão exige confirmação e produto identificado', async () => {
 })
 
 test('cliques durante exclusão não enviam operações duplicadas e sucesso só aparece ao concluir', async () => {
-  const { page, requests, notifications, confirmations } = productPage()
+  const { page, requests, notifications, confirmations, subscriptionRefreshes } = productPage()
   const first = page.removeProduct({ id: 'product-1', name: 'Peça' })
   const repeated = page.removeProduct({ id: 'product-1', name: 'Peça' })
   const other = page.removeProduct({ id: 'product-2', name: 'Outra peça' })
@@ -57,6 +58,7 @@ test('cliques durante exclusão não enviam operações duplicadas e sucesso só
   assert.equal(confirmations.length, 1)
   assert.equal(requests[0].resource, 'products')
   assert.equal(requests[0].id, 'product-1')
+  assert.deepEqual(subscriptionRefreshes, [true])
   assert.deepEqual(notifications, [['Produto excluído com sucesso.']])
 })
 

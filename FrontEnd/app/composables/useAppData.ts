@@ -38,7 +38,7 @@ export type Product = {
   name: string; subtitle: string; sku: string; category: string; price: number; weight: number;
   description?: string; printerId?: string; printer?: string; layer?: number; infill?: number; dimensions?: string;
   printFileName?: string; printFileFormat?: string; printFileHash?: string; printFileSizeBytes?: number; printFileStorageKey?: string;
-  printProfile?: Record<string, number | string | boolean | null | undefined>;
+  printProfile?: Record<string, unknown>;
   compatibility?: Record<string, number | string | boolean | string[] | null | undefined>;
   validationStatus?: string; validationMessage?: string;
   packaging?: number; materials?: number; labor?: number; energy?: boolean; marketplaceFee?: number; desiredMargin?: number;
@@ -152,6 +152,10 @@ export type DashboardSummary = {
   monthlyRevenue: number[]
   monthlyExpenses: number[]
   monthlyOrders: number[]
+  monthlyExpenseTotal: number[]
+  monthlyProfit: number[]
+  monthlyOrderCount: number[]
+  monthlyTicket: number[]
   expenseSegments: ChartSegment[]
   productPerformance: Array<{ id: string; name: string; sku: string; thumb: string; margin: number; sales: number; orderProfit: number }>
   goals: Goal[]
@@ -202,6 +206,7 @@ export const emptyDashboardSummary = (period = { year: new Date().getFullYear(),
   period: { year: period.year, month: period.months[0], months: [...period.months] },
   totals: { revenue: 0, netRevenue: 0, profit: 0, fees: 0, shipping: 0, manualExpenses: 0, recipeCost: 0, expenseTotal: 0, orderCount: 0, ticket: 0, margin: 0 },
   monthlyRevenue: Array(12).fill(0), monthlyExpenses: Array(12).fill(0), monthlyOrders: Array(12).fill(0),
+  monthlyExpenseTotal: Array(12).fill(0), monthlyProfit: Array(12).fill(0), monthlyOrderCount: Array(12).fill(0), monthlyTicket: Array(12).fill(0),
   expenseSegments: [], productPerformance: [], goals: [],
   jobCounts: { active: 0, queued: 0, occupiedPrinters: 0 }, printerCount: 0, queuePrinters: [], maintenancePrinters: [], offlinePrinters: [], overdueOrders: [], integrationErrors: [],
   onboarding: { companyConfigured: false, productCount: 0, printerMode: '' },
@@ -295,6 +300,9 @@ const mockDashboardSummary = (source: AppData, period: { year: number; months: n
       if (date?.year === period.year && date.month >= 1 && date.month <= 12) {
         const monthIndex = date.month - 1
         summary.monthlyRevenue[monthIndex] += Number(order.gross || 0); summary.monthlyOrders[monthIndex] += quantity || 1
+        const product = productsById.get(String(order.productId || '')) || productsByName.get(order.product)
+        summary.monthlyExpenseTotal[monthIndex] += Number(order.fee || 0) + Number(order.shipping || 0) + Number(product?.cost || 0) * quantity
+        summary.monthlyProfit[monthIndex] += Number(order.profit || 0); summary.monthlyOrderCount[monthIndex] += 1
         if (period.months.includes(date.month)) {
           summary.totals.revenue += Number(order.gross || 0); summary.totals.netRevenue += Number(order.net || 0); summary.totals.profit += Number(order.profit || 0)
           summary.totals.fees += Number(order.fee || 0); summary.totals.shipping += Number(order.shipping || 0); summary.totals.orderCount += 1
@@ -317,9 +325,11 @@ const mockDashboardSummary = (source: AppData, period: { year: number; months: n
     if (date?.year !== period.year || date.month < 1 || date.month > 12) continue
     const value = Number(expense.value || 0)
     summary.monthlyExpenses[date.month - 1] += value
+    summary.monthlyExpenseTotal[date.month - 1] += value
     if (period.months.includes(date.month)) { summary.totals.manualExpenses += value; categories.set(expense.category, (categories.get(expense.category) || 0) + value) }
   }
   summary.totals.expenseTotal = summary.totals.manualExpenses + summary.totals.fees + summary.totals.shipping + summary.totals.recipeCost
+  summary.monthlyTicket = summary.monthlyRevenue.map((value, index) => summary.monthlyOrderCount[index] ? value / summary.monthlyOrderCount[index] : 0)
   const colors = ['#1768f2', '#29b6c8', '#f59e0b', '#fb923c', '#c83bb7', '#7d8799']
   summary.expenseSegments = [...categories.entries()].sort((a, b) => b[1] - a[1]).map(([label, value], index) => ({ label, value: summary.totals.manualExpenses ? Number((value / summary.totals.manualExpenses * 100).toFixed(1)) : 0, color: colors[index % colors.length] }))
   summary.productPerformance = source.products.map(product => { const item = performance.get(product.name) || { sales: 0, profit: 0 }; return { id: String(product.id || ''), name: product.name, sku: product.sku, thumb: product.thumb, margin: Number(product.margin || 0), sales: item.sales, orderProfit: item.profit } }).sort((a, b) => b.orderProfit - a.orderProfit)

@@ -151,6 +151,7 @@ const submit = async () => {
 .password-reset-page{min-height:100svh;background:#eef3fa;color:var(--ink)}
 .password-reset-shell{display:grid;min-height:100svh;grid-template-columns:minmax(0,1.05fr) minmax(420px,.95fr);align-items:center}
 .password-reset-context{position:relative;display:flex;min-height:100svh;box-sizing:border-box;flex-direction:column;justify-content:space-between;padding:40px clamp(24px,4vw,64px);color:#e5efff;background-image:linear-gradient(180deg,rgba(3,15,43,.18),rgba(3,15,43,.08) 38%,rgba(3,15,43,.94) 86%),url('~/assets/img/imagemLoginEntrar.png');background-size:cover;background-position:65% center}
+.password-reset-context{background-image:linear-gradient(180deg,rgba(3,15,43,.18),rgba(3,15,43,.08) 38%,rgba(3,15,43,.94) 86%),image-set(url('~/assets/img/imagemLoginEntrar.webp') type('image/webp'),url('~/assets/img/imagemLoginEntrar.png') type('image/png'))}
 .password-reset-context__top,.password-reset-context__footer{display:flex;align-items:center;gap:8px;color:#b7c8e4;font-size:11px;font-weight:750}
 .password-reset-context__top span{width:8px;height:8px;border-radius:50%;background:var(--blue);box-shadow:0 0 0 4px rgba(23,104,242,.15)}
 .password-reset-context__content{max-width:440px;margin:auto 0 28px;padding-top:clamp(180px,28vh,340px)}
@@ -189,6 +190,7 @@ const submit = async () => {
 @media(max-width:860px){
   .password-reset-shell{grid-template-columns:minmax(0,1fr);align-items:start}
   .password-reset-context{min-height:290px;padding:24px;background-position:65% 60%;background-image:linear-gradient(90deg,rgba(3,15,43,.72),rgba(3,15,43,.08)),url('~/assets/img/imagemLoginEntrar.png')}
+  .password-reset-context{background-image:linear-gradient(90deg,rgba(3,15,43,.72),rgba(3,15,43,.08)),image-set(url('~/assets/img/imagemLoginEntrar.webp') type('image/webp'),url('~/assets/img/imagemLoginEntrar.png') type('image/png'))}
   .password-reset-context__content{max-width:290px;margin:28px 0 60px;padding:0}
   .password-reset-context h2{font-size:26px}
   .password-reset-context__content p,.password-reset-context__footer{display:none}

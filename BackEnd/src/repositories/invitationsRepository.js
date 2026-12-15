@@ -5,7 +5,7 @@ import { hasDatabase, query, tenantQuery, withTenant } from '../db/pool.js'
 import { blindIndex, decryptField, encryptField } from '../security/crypto.js'
 import { writeAuditEvent } from '../services/operationalEvents.js'
 import { sendInvitationEmail } from '../services/email.js'
-import { assertTenantResourceLimit } from '../services/subscriptionEntitlements.js'
+import { assertTenantResourceLimit, resolveTenantEntitlement, supportsSubscriptionFeature } from '../services/subscriptionEntitlements.js'
 
 const inviteRoles = new Set(['admin', 'financeiro', 'producao', 'usuario'])
 export const INVITATION_TTL_HOURS = 48
@@ -100,6 +100,10 @@ export const acceptInvitation = async ({ token, name, password }) => {
     const inviteResult = await client.query(`select id, tenant_id, email, email_hash, role from tenant_invitations where id = $1 and accepted_at is null and revoked_at is null and expires_at > now() for update`, [found.id])
     const invite = inviteResult.rows[0]
     if (!invite) throw new Error('Convite invalido ou expirado.')
+    const entitlement = await resolveTenantEntitlement(found.tenant_id, client)
+    if (entitlement.mode === 'read_only' || !supportsSubscriptionFeature(entitlement, 'team')) {
+      throw new Error('O plano atual nao permite aceitar convites de equipe.')
+    }
     const exists = await client.query('select id from users where email_hash = $1 limit 1', [invite.email_hash])
     if (exists.rowCount) throw new Error('Convite invalido ou expirado.')
     await assertTenantResourceLimit(client, found.tenant_id, 'users')

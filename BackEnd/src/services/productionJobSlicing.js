@@ -1,13 +1,52 @@
 const text = (value, max = 160) => String(value || '').trim().slice(0, max)
+const SINGLE_PLATE_PROFILE_SUFFIX = '-single-plate-v1'
+
+const plateIndexFromProfile = (profileId) => {
+  const id = String(profileId || '')
+  if (id.endsWith(SINGLE_PLATE_PROFILE_SUFFIX)) return 1
+  const index = Number(id.match(/-plate-(\d+)-v1$/)?.[1] || 0)
+  return Number.isSafeInteger(index) && index > 0 ? index : null
+}
+
+const boundedProfileId = (value) => {
+  const id = String(value || '').trim()
+  const suffix = id.match(/-(?:single-plate|plate-\d+)-v1$/)?.[0]
+  if (suffix && suffix.length < 120 && plateIndexFromProfile(id) != null) {
+    return `${id.slice(0, -suffix.length).slice(0, 120 - suffix.length)}${suffix}`
+  }
+  return id.slice(0, 120)
+}
 
 const metric = (value, max) => {
   const number = Number(value)
   return Number.isFinite(number) && number >= 0 && number <= max ? number : null
 }
 
+export const resolvePrintProfileForSlicedArtifact = (profile, hasSlicedArtifact, slicerProfileId) => {
+  const source = profile && typeof profile === 'object' && !Array.isArray(profile) ? profile : {}
+  const plateFromArtifact = plateIndexFromProfile(slicerProfileId)
+  return hasSlicedArtifact && Number.isSafeInteger(plateFromArtifact) && plateFromArtifact > 0
+    ? { ...source, plate: plateFromArtifact, plateIndex: plateFromArtifact, param: `Metadata/plate_${plateFromArtifact}.gcode` }
+    : source
+}
+
+export const markSinglePlateSlicerProfile = (profileId) => {
+  const id = String(profileId || '').trim()
+  if (!id) throw new Error('Perfil de slicing obrigatorio.')
+  return boundedProfileId(id.endsWith(SINGLE_PLATE_PROFILE_SUFFIX) ? id : `${id}${SINGLE_PLATE_PROFILE_SUFFIX}`)
+}
+
+export const markPlateSlicerProfile = (profileId, plateIndex) => {
+  const id = String(profileId || '').trim().replace(/-(?:single-plate|plate-\d+)-v1$/, '')
+  const index = Number(plateIndex)
+  if (!id) throw new Error('Perfil de slicing obrigatorio.')
+  if (!Number.isSafeInteger(index) || index < 1) throw new Error('Indice da placa fatiada invalido.')
+  return boundedProfileId(`${id}-plate-${index}-v1`)
+}
+
 export const normalizeSlicingArtifact = (payload = {}) => {
   const artifact = payload.artifact || {}
-  const profileId = text(payload.profileId, 120)
+  const profileId = boundedProfileId(payload.profileId)
   const profileVersion = text(payload.profileVersion, 80)
   const idempotencyKey = text(payload.idempotencyKey, 160)
   const name = text(artifact.name, 180)
@@ -36,7 +75,7 @@ export const normalizeSlicingArtifact = (payload = {}) => {
 export const recordProductionJobSlicingArtifact = async ({ client, tenantId, agentId, printJobId, payload }) => {
   const slicing = normalizeSlicingArtifact(payload)
   const result = await client.query(
-    `select j.id, j.status, j.slicing_artifact_sha256, j.slicing_artifact_storage_key
+    `select j.id, j.status, j.slicing_artifact_sha256, j.slicing_artifact_storage_key, j.slicer_profile_id
        from print_jobs j
        join agent_printers ap on ap.id = j.agent_printer_id and ap.tenant_id = j.tenant_id
       where j.tenant_id = $1 and j.id = $2 and ap.agent_id = $3
@@ -48,6 +87,13 @@ export const recordProductionJobSlicingArtifact = async ({ client, tenantId, age
   const job = result.rows[0]
   if (job.slicing_artifact_sha256) {
     if (String(job.slicing_artifact_sha256).toLowerCase() === slicing.artifact.hash && String(job.slicing_artifact_storage_key || '') === slicing.artifact.storageKey) {
+      const recordedPlate = plateIndexFromProfile(job.slicer_profile_id)
+      const requestedPlate = plateIndexFromProfile(slicing.profileId)
+      if (recordedPlate != null && requestedPlate != null && recordedPlate !== requestedPlate) {
+        const conflict = new Error('Artefato ja registrado para outra placa de impressao.')
+        conflict.statusCode = 409
+        throw conflict
+      }
       return { idempotent: true, artifact: slicing.artifact }
     }
     const conflict = new Error('Production Job ja possui outro artefato de slicing.')

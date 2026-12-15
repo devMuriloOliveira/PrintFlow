@@ -625,11 +625,11 @@ export const migrate =
     await query(`
       insert into platform_plans (id, code, name, description, monthly_reference_price, yearly_reference_price, limits, features, trial_days)
       values
-        ('plan_free', 'free', 'FREE', 'Organize sua operação com gestão manual dentro dos limites do plano.', 0, 0, '{"clients":20,"products":10,"ordersMonthly":15,"printers":1,"filaments":5,"goals":1}', '{"coreOperations":true,"marketplaces":false,"advancedReports":false,"manualPrinters":true,"agent":false,"team":false}', 0),
+        ('plan_free', 'free', 'FREE', 'Organize sua operação com gestão manual dentro dos limites do plano.', 0, 0, '{"clients":20,"products":5,"ordersMonthly":15,"printers":1,"filaments":5,"goals":1}', '{"coreOperations":true,"marketplaces":false,"advancedReports":false,"manualPrinters":true,"agent":false,"team":false}', 0),
         ('plan_starter', 'starter', 'PRO', 'Conecte e automatize sua produção.', 19.90, 199.90, '{"users":8}', '{"coreOperations":true,"marketplaces":true,"advancedReports":true,"manualPrinters":true,"agent":true,"team":true,"prioritySupport":true}', 0)
       on conflict (code) do nothing
     `)
-    await query(`update platform_plans set name = 'FREE', description = 'Organize sua operação com gestão manual dentro dos limites do plano.', monthly_reference_price = 0, yearly_reference_price = 0, limits = '{"clients":20,"products":10,"ordersMonthly":15,"printers":1,"filaments":5,"goals":1}'::jsonb, features = '{"coreOperations":true,"marketplaces":false,"advancedReports":false,"manualPrinters":true,"agent":false,"team":false}'::jsonb, trial_days = 0, yearly_enabled = false, active = true, updated_at = now() where code = 'free'`)
+    await query(`update platform_plans set name = 'FREE', description = 'Organize sua operação com gestão manual dentro dos limites do plano.', monthly_reference_price = 0, yearly_reference_price = 0, limits = '{"clients":20,"products":5,"ordersMonthly":15,"printers":1,"filaments":5,"goals":1}'::jsonb, features = '{"coreOperations":true,"marketplaces":false,"advancedReports":false,"manualPrinters":true,"agent":false,"team":false}'::jsonb, trial_days = 0, yearly_enabled = false, active = true, updated_at = now() where code = 'free'`)
     await query(`update platform_plans set name = 'PRO', description = 'Conecte e automatize sua produção.', mercado_pago_monthly_plan_id = case when monthly_reference_price <> 19.90 then '' else mercado_pago_monthly_plan_id end, mercado_pago_yearly_plan_id = case when yearly_reference_price <> 199.90 then '' else mercado_pago_yearly_plan_id end, monthly_reference_price = 19.90, yearly_reference_price = 199.90, limits = '{"users":8}'::jsonb, features = '{"coreOperations":true,"marketplaces":true,"advancedReports":true,"manualPrinters":true,"agent":true,"team":true,"prioritySupport":true}'::jsonb, trial_days = 0, yearly_enabled = false, active = true, updated_at = now() where code = 'starter'`)
     await query(`update platform_plans set active = false, updated_at = now() where code in ('growth', 'scale')`)
 
@@ -781,8 +781,19 @@ export const migrate =
       `
     )
 
-    await query(`alter table users add column if not exists email_verified_at timestamptz`)
-    await query(`update users set email_verified_at = coalesce(email_verified_at, created_at) where email_verified_at is null`)
+    // Only accounts predating the verification column are eligible for the legacy backfill.
+    await query(`
+      do $$
+      begin
+        if not exists (
+          select 1 from pg_attribute
+          where attrelid = 'users'::regclass and attname = 'email_verified_at' and not attisdropped
+        ) then
+          alter table users add column email_verified_at timestamptz;
+          update users set email_verified_at = created_at where email_verified_at is null;
+        end if;
+      end $$
+    `)
 
     await query(`
       create table if not exists auth_email_tokens (

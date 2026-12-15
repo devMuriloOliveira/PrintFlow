@@ -34,6 +34,8 @@ export const emptyDashboardSummary = (options = {}) => ({
   monthlyRevenue: Array(12).fill(0),
   monthlyExpenses: Array(12).fill(0),
   monthlyOrders: Array(12).fill(0),
+  monthlyExpenseTotal: Array(12).fill(0), monthlyProfit: Array(12).fill(0),
+  monthlyOrderCount: Array(12).fill(0), monthlyTicket: Array(12).fill(0),
   expenseSegments: [],
   productPerformance: [],
   goals: [],
@@ -89,6 +91,10 @@ export const buildDashboardSummary = (data = {}, options = {}) => {
       const month = Number(soldAt.slice(5, 7)) - 1
       summary.monthlyRevenue[month] += number(order.gross)
       summary.monthlyOrders[month] += number(order.qty) || 1
+      const product = productsById.get(String(order.productId || '')) || productsByName.get(order.product)
+      summary.monthlyExpenseTotal[month] += number(order.fee) + number(order.shipping) + number(product?.cost) * number(order.qty)
+      summary.monthlyProfit[month] += number(order.profit)
+      summary.monthlyOrderCount[month] += 1
     }
     if (status !== 'Cancelado' && selectedDate(soldAt)) {
       const quantity = number(order.qty)
@@ -117,12 +123,17 @@ export const buildDashboardSummary = (data = {}, options = {}) => {
   for (const expense of expenses) {
     const value = number(expense.value)
     const spentAt = calendarDate(expense.date)
-    if (spentAt >= bounds.yearFrom && spentAt < bounds.yearTo) summary.monthlyExpenses[Number(spentAt.slice(5, 7)) - 1] += value
+    if (spentAt >= bounds.yearFrom && spentAt < bounds.yearTo) {
+      const month = Number(spentAt.slice(5, 7)) - 1
+      summary.monthlyExpenses[month] += value
+      summary.monthlyExpenseTotal[month] += value
+    }
     if (!selectedDate(spentAt)) continue
     summary.totals.manualExpenses += value
     categoryTotals.set(expense.category, (categoryTotals.get(expense.category) || 0) + value)
   }
   summary.totals.expenseTotal = summary.totals.manualExpenses + summary.totals.fees + summary.totals.shipping + summary.totals.recipeCost
+  summary.monthlyTicket = summary.monthlyRevenue.map((value, index) => summary.monthlyOrderCount[index] ? value / summary.monthlyOrderCount[index] : 0)
   summary.expenseSegments = [...categoryTotals.entries()].sort((a, b) => b[1] - a[1]).map(([label, value], index) => ({
     label,
     value: summary.totals.manualExpenses ? Number((value / summary.totals.manualExpenses * 100).toFixed(1)) : 0,
@@ -228,8 +239,9 @@ const analyticsSql = `
       'orderCount', count(*) filter (where status <> 'Cancelado')
     ) from month_sales) as sales_totals,
     (select coalesce(sum(amount), 0) from month_expenses) as manual_expenses,
-    (select coalesce(jsonb_agg(jsonb_build_object('month', month, 'revenue', revenue, 'orders', orders) order by month), '[]'::jsonb)
-      from (select extract(month from sold_at)::int as month, sum(gross) as revenue, sum(case when quantity = 0 then 1 else quantity end) as orders
+    (select coalesce(jsonb_agg(jsonb_build_object('month', month, 'revenue', revenue, 'orders', orders, 'count', count, 'profit', profit, 'costs', costs) order by month), '[]'::jsonb)
+      from (select extract(month from sold_at)::int as month, sum(gross) as revenue, sum(case when quantity = 0 then 1 else quantity end) as orders,
+          count(*) as count, sum(profit) as profit, coalesce(sum(fee), 0) + coalesce(sum(shipping), 0) + coalesce(sum(recipe_cost), 0) as costs
         from sales where status <> 'Cancelado' and sold_at >= $2::date and sold_at < $3::date group by extract(month from sold_at)) monthly) as monthly_sales,
     (select coalesce(jsonb_agg(jsonb_build_object('month', month, 'value', value) order by month), '[]'::jsonb)
       from (select extract(month from expense_date)::int as month, sum(amount) as value from expense_data
@@ -321,11 +333,16 @@ const mapDatabaseSummary = (analytics, operational, period) => {
   summary.totals.margin = summary.totals.revenue ? summary.totals.profit / summary.totals.revenue * 100 : 0
   for (const item of analytics.monthly_sales || []) {
     const index = Number(item.month) - 1
-    if (index >= 0 && index < 12) { summary.monthlyRevenue[index] = number(item.revenue); summary.monthlyOrders[index] = number(item.orders) }
+    if (index >= 0 && index < 12) {
+      summary.monthlyRevenue[index] = number(item.revenue); summary.monthlyOrders[index] = number(item.orders)
+      summary.monthlyOrderCount[index] = number(item.count); summary.monthlyProfit[index] = number(item.profit)
+      summary.monthlyExpenseTotal[index] = number(item.costs)
+      summary.monthlyTicket[index] = summary.monthlyOrderCount[index] ? summary.monthlyRevenue[index] / summary.monthlyOrderCount[index] : 0
+    }
   }
   for (const item of analytics.monthly_expenses || []) {
     const index = Number(item.month) - 1
-    if (index >= 0 && index < 12) summary.monthlyExpenses[index] = number(item.value)
+    if (index >= 0 && index < 12) { summary.monthlyExpenses[index] = number(item.value); summary.monthlyExpenseTotal[index] += number(item.value) }
   }
   const categoryTotal = (analytics.expense_categories || []).reduce((total, item) => total + number(item.total), 0)
   summary.expenseSegments = (analytics.expense_categories || []).map((item, index) => ({ label: item.label, value: categoryTotal ? Number((number(item.total) / categoryTotal * 100).toFixed(1)) : 0, color: expenseColors[index % expenseColors.length] }))

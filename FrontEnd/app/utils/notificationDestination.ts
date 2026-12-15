@@ -5,6 +5,7 @@ const destinations: Record<string, string> = {
   'agent.offline': '/impressoras',
   'agent.command_failed': '/impressoras',
   'production.printer_missing': '/produtos',
+  'production.invalid_batch_size': '/produtos',
   'marketplace.sync_failed': '/marketplaces',
   'marketplace.sale_received': '/marketplaces?secao=pedidos',
   'marketplace.product_link_missing': '/marketplaces',

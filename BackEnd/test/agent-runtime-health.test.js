@@ -61,6 +61,21 @@ test('calcula percentis aproximados a partir de buckets sem inventar amostras an
   assert.equal(result.metrics[0].p99Ms, 1000)
 })
 
+test('reconciliacao de inicio exige capacidade de versao numerica exata e descarta campos extras', () => {
+  const result = normalizeAgentRuntimeHealth({
+    capabilities: { reconcilePrintStart: 1, unexpectedCapability: true, secret: 'never-store' }
+  })
+  assert.deepEqual(result.capabilities, { reconcilePrintStart: 1 })
+  assert.equal(JSON.stringify(result).includes('never-store'), false)
+
+  for (const capabilities of [undefined, null, [], '1', 1, true, {},
+    ...[undefined, null, true, false, '1', '1.0', 0, -1, 1.1, 2, [], {}]
+      .map(reconcilePrintStart => ({ reconcilePrintStart }))]) {
+    assert.equal(normalizeAgentRuntimeHealth({ capabilities }).capabilities, undefined,
+      `nao anunciar reconciliacao para ${JSON.stringify(capabilities)}`)
+  }
+})
+
 test('normaliza progresso incremental de discovery e remove credenciais inesperadas', () => {
   const progress = normalizeAgentCommandProgress({
     type: 'discovery', discoveredCount: 4,

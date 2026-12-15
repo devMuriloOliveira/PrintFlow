@@ -40,6 +40,10 @@ test('resumo do dashboard preserva totais, series e exclusao de cancelados', () 
   assert.equal(summary.monthlyOrders[1], 4)
   assert.equal(summary.monthlyExpenses[0], 20)
   assert.equal(summary.monthlyExpenses[1], 30)
+  assert.deepEqual(summary.monthlyExpenseTotal.slice(0, 2), [52, 50])
+  assert.deepEqual(summary.monthlyProfit.slice(0, 2), [30, 15])
+  assert.deepEqual(summary.monthlyOrderCount.slice(0, 2), [1, 2])
+  assert.deepEqual(summary.monthlyTicket.slice(0, 2), [100, 30])
   assert.deepEqual(summary.orderStages, { awaiting: 1, production: 2, shipping: 0, completed: 0 })
   assert.equal(summary.productPerformance[0].name, 'Produto A')
   assert.equal(summary.productPerformance[0].sales, 2)
@@ -96,7 +100,7 @@ test('consultas agregadas usam parametro de tenant e mapeiam somente o contrato 
     {
       sales_totals: { revenue: 100, netRevenue: 90, profit: 30, fees: 5, shipping: 5, recipeCost: 20, orderCount: 2 },
       manual_expenses: 10,
-      monthly_sales: [{ month: 1, revenue: 100, orders: 2 }],
+      monthly_sales: [{ month: 1, revenue: 100, orders: 3, count: 2, profit: 30, costs: 30 }],
       monthly_expenses: [{ month: 1, value: 10 }],
       expense_categories: [{ label: 'Energia', total: 10 }],
       product_performance: [{ id: 1, name: 'Produto', sku: 'P', thumb: 'box', margin: 30, sales: 2, orderProfit: 30 }],
@@ -122,6 +126,10 @@ test('consultas agregadas usam parametro de tenant e mapeiam somente o contrato 
   assert.ok(calls.every((call) => call.sql.includes('$1')))
   assert.equal(summary.totals.expenseTotal, 40)
   assert.equal(summary.monthlyRevenue[0], 100)
+  assert.equal(summary.monthlyExpenseTotal[0], 40)
+  assert.equal(summary.monthlyProfit[0], 30)
+  assert.equal(summary.monthlyOrderCount[0], 2)
+  assert.equal(summary.monthlyTicket[0], 50)
   assert.deepEqual(summary.orderStages, { awaiting: 1, production: 1, shipping: 0, completed: 0 })
   assert.equal(summary.queuePrinters[0].progress, 50)
   assert.deepEqual(summary.lowStockItems, [{ id: '1', name: 'PLA', remaining: 100, minStock: 250 }])

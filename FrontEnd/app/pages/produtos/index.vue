@@ -141,6 +141,7 @@ const removeProduct = async (product: any) => {
   deletingProductId.value = String(product.id)
   try {
     await deleteItem('products', product.id)
+    void subscription.load(true)
     notify('Produto excluído com sucesso.')
   } catch (error: any) {
     notify(error?.data?.error || error?.message || 'Não foi possível excluir o produto.', 'info')

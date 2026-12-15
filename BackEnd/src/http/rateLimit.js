@@ -7,11 +7,15 @@ const activeRequests = new Map()
 
 const isAuthPath = (path) => [
   '/api/auth/login',
+  '/api/auth/google',
   '/api/auth/register',
   '/api/auth/verify-email',
+  '/api/auth/verify-email/resend',
   '/api/auth/password-reset/request',
   '/api/auth/password-reset/confirm',
   '/api/auth/mfa/login',
+  '/api/auth/mfa/disable',
+  '/api/auth/mfa/recovery-codes',
   '/api/auth/change-password/request-code',
   '/api/auth/change-password/confirm',
   '/api/auth/invitations/accept',

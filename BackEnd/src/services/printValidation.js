@@ -32,6 +32,31 @@ const fileExtension =
         .pop()
     )
 
+export const createPrintCompatibilityTarget = (product, action) => {
+  if (!product) throw new Error('Produto do Production Job obrigatorio.')
+
+  if (action === 'start' && product.slicing_artifact_storage_key) {
+    return {
+      ...product,
+      print_file_name: product.slicing_artifact_name || '',
+      print_file_format: product.slicing_artifact_format || 'gcode',
+      print_file_hash: product.slicing_artifact_sha256 || '',
+      print_file_size_bytes: Number(product.slicing_artifact_size_bytes || 0),
+      print_file_storage_key: product.slicing_artifact_storage_key
+    }
+  }
+
+  if (action !== 'slice') return product
+
+  const sourceName = String(product.print_file_name || '')
+  const outputName = sourceName.replace(/\.[^.\\/]+$/, '.gcode')
+  return {
+    ...product,
+    print_file_name: outputName,
+    print_file_format: 'gcode'
+  }
+}
+
 const normalizeList =
   (value) => {
     if (Array.isArray(value)) {
@@ -113,6 +138,44 @@ const firstPositiveNumber =
     return 0
   }
 
+export const resolvePrintProfileForSlicing = (product) => {
+  const profile = product?.print_profile && typeof product.print_profile === 'object' && !Array.isArray(product.print_profile)
+    ? product.print_profile
+    : {}
+  const layerHeight = firstPositiveNumber(product?.layer_height, profile.layerHeightMm)
+  const infill = firstPositiveNumber(product?.infill, profile.infillPercent)
+  const plateOptions = Array.isArray(profile.plateOptions) ? profile.plateOptions : []
+  const plateIndices = plateOptions.map((plate) => Number(plate?.index))
+  const fileHash = String(product?.print_file_hash || '')
+  const inventoryHash = String(profile.plateInventoryHash || '')
+  if (plateOptions.length && (!fileHash || inventoryHash !== fileHash)) {
+    throw new Error('Inventario de placas nao corresponde ao arquivo atual; envie o 3MF novamente para extrair os metadados.')
+  }
+  if (profile.plateIndex != null && profile.plateIndex !== '' && inventoryHash && inventoryHash !== fileHash) {
+    throw new Error('Selecao de placa pertence a outro arquivo; escolha novamente a placa do 3MF atual.')
+  }
+  if (plateOptions.length && plateIndices.some((index, position) => !Number.isSafeInteger(index) || index < 1 || plateIndices.indexOf(index) !== position)) {
+    throw new Error('Inventario de placas do arquivo 3MF invalido; envie o arquivo novamente para extrair os metadados.')
+  }
+  const selectedPlateIndex = profile.plateIndex == null || profile.plateIndex === '' ? null : Number(profile.plateIndex)
+  if (selectedPlateIndex != null && (!Number.isSafeInteger(selectedPlateIndex) || selectedPlateIndex < 1)) {
+    throw new Error('Selecao de placa invalida; informe um indice inteiro maior que zero.')
+  }
+  if (plateIndices.length > 1 && selectedPlateIndex == null) {
+    throw new Error('Fatiamento bloqueado: selecione uma placa do projeto 3MF antes de preparar o G-code.')
+  }
+  if (selectedPlateIndex != null && plateIndices.length && !plateIndices.includes(selectedPlateIndex)) {
+    throw new Error('Placa selecionada nao pertence ao inventario do arquivo 3MF; escolha uma das placas extraidas.')
+  }
+  const plateIndex = selectedPlateIndex ?? (plateIndices.length === 1 ? plateIndices[0] : null)
+  return {
+    ...profile,
+    ...(plateIndex ? { plateIndex } : {}),
+    ...(layerHeight > 0 ? { layerHeightMm: layerHeight } : {}),
+    ...(infill > 0 ? { infillPercent: infill } : {})
+  }
+}
+
 const almostEqual =
   (left, right, tolerance = 0.01) =>
     Math.abs(
@@ -184,11 +247,16 @@ export const validatePrintCompatibility =
         product.print_file_name
       )
 
+    const isGcode3mfContainer =
+      normalize(printer?.agent_protocol || printer?.agentProtocol || product?.printer_protocol) === 'bambu' &&
+      format === 'gcode' &&
+      normalize(product.print_file_name).endsWith('.gcode.3mf')
+
     if (
       extension &&
       format &&
-      extension !==
-        format
+      extension !== format &&
+      !isGcode3mfContainer
     ) {
       errors.push(
         `Extensao do arquivo (${extension.toUpperCase()}) nao confere com o formato informado (${format.toUpperCase()}).`

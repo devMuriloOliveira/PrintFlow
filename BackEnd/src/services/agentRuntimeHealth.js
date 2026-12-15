@@ -84,6 +84,10 @@ export const normalizeAgentRuntimeHealth = value => {
       degraded: boundedInteger(value.printers?.degraded, { max: 10_000 }),
       offline: boundedInteger(value.printers?.offline, { max: 10_000 })
     },
+    ...(value.capabilities && typeof value.capabilities === 'object' && !Array.isArray(value.capabilities) &&
+      value.capabilities.reconcilePrintStart === 1
+      ? { capabilities: { reconcilePrintStart: 1 } }
+      : {}),
     metrics
   }
 

@@ -159,6 +159,14 @@ test('login possui rate limiting contra brute force', async () => {
   assert.equal(blocked.headers['Retry-After'], '60')
 })
 
+test('login Google compartilha o limite das rotas de autenticacao', async () => {
+  const ip = '192.0.2.178'
+  const body = { credential: 'fixture' }
+  assert.equal((await request({ method: 'POST', path: '/api/auth/google', body, ip })).status, 400)
+  assert.equal((await request({ method: 'POST', path: '/api/auth/google', body, ip })).status, 400)
+  assert.equal((await request({ method: 'POST', path: '/api/auth/google', body, ip })).status, 429)
+})
+
 test('rate limit usa o IP confiavel do proxy e ignora X-Forwarded-For informado pelo cliente', async () => {
   const trustedClientIp = `198.51.100.${Math.floor(Math.random() * 200) + 20}`
   const body = { email: 'nao-existe-proxy@example.com', password: 'SenhaErrada1!' }

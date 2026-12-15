@@ -7,12 +7,63 @@ import { blindIndex, blindIndexesForLookup, decryptField, encryptField } from '.
 import { validCompanyDocument } from '../services/companyDocument.js'
 import { writeAuditEvent } from '../services/operationalEvents.js'
 import { generateMfaSecret, verifyTotpCode } from '../services/mfa.js'
+import { resolveTenantEntitlement } from '../services/subscriptionEntitlements.js'
 
 const memoryUsers = new Map()
 const memoryUsersById = new Map()
 const memoryRefreshTokens = new Map()
 const memoryAuthTokens = new Map()
 const memoryMfa = new Map()
+const memoryMfaLocks = new Map()
+const recoveryPurpose = 'mfa_recovery'
+const recoveryError = () => Object.assign(new Error('Codigo MFA invalido.'), { code: 'mfa_proof_invalid' })
+const normalizeRecoveryCode = code => String(code || '').trim().toLowerCase().replace(/-/g, '')
+const recoveryHash = (userId, code) => authTokenHash(`${recoveryPurpose}:${userId}:${normalizeRecoveryCode(code)}`)
+
+const withMemoryMfaLock = async (userId, callback) => {
+  const key = String(userId)
+  const previous = memoryMfaLocks.get(key) || Promise.resolve()
+  let release
+  const current = new Promise(resolve => { release = resolve })
+  memoryMfaLocks.set(key, current)
+  await previous
+  try { return await callback() }
+  finally { release(); if (memoryMfaLocks.get(key) === current) memoryMfaLocks.delete(key) }
+}
+
+// Lock order for login: deletion request -> factor -> user -> proofs -> new
+// session. The shared user lock serializes credential revocation; the callback
+// must not update existing refresh rows (revocation locks factor -> users ->
+// refresh, sharing the factor mutex before its refresh snapshot).
+const withMfaLock = async (user, callback, { login = false, privileged = false, tokenVersion } = {}) => {
+  if (!hasDatabase) return withMemoryMfaLock(user.id, async () => {
+    const mfa = memoryMfa.get(String(user.id))
+    if (!mfa) throw recoveryError()
+    if (tokenVersion !== undefined && Number(memoryUsersById.get(String(user.id))?.token_version) !== tokenVersion) throw new Error('Token invalido ou expirado.')
+    return callback(null, mfa.secret)
+  })
+  return withTenant(user.tenantId, async client => {
+    if (login) await client.query("select id from tenant_deletion_requests where tenant_id = $1 and status = 'pending' for update", [user.tenantId])
+    const result = await client.query('select secret from user_mfa where user_id = $1 and enabled = true for update', [String(user.id)])
+    if (!result.rows[0]) throw recoveryError()
+    const identity = await client.query(`select tm.role, u.role as platform_role, u.token_version from users u
+      join tenant_memberships tm on tm.tenant_id = u.tenant_id and tm.user_id = u.id
+      join tenants t on t.id = u.tenant_id
+      where u.id::text = $1 and u.tenant_id = $2 and u.status = 'active' and tm.status = 'active'${tokenVersion !== undefined ? ' for share of u' : ''}`, [String(user.id), user.tenantId])
+    const current = identity.rows[0]
+    if (!current || (privileged && current.role !== 'owner' && current.platform_role !== 'platform_super_admin')) throw recoveryError()
+    if (tokenVersion !== undefined && Number(current.token_version) !== tokenVersion) throw new Error('Token invalido ou expirado.')
+    return callback(client, decryptField(result.rows[0].secret))
+  })
+}
+
+const invalidateMfaTokens = async (userId, client) => {
+  if (!hasDatabase) {
+    for (const entry of memoryAuthTokens.values()) if (entry.userId === String(userId) && [recoveryPurpose, 'mfa_login'].includes(entry.purpose) && !entry.consumedAt) entry.consumedAt = new Date()
+    return
+  }
+  await client.query("update auth_email_tokens set consumed_at = clock_timestamp() where user_id = $1 and purpose in ('mfa_recovery', 'mfa_login') and consumed_at is null", [String(userId)])
+}
 
 const normalizeEmail = (email) => String(email || '').trim().toLowerCase()
 const isConfiguredPlatformSuperAdmin = (email) => env.platformSuperAdminEmails.includes(normalizeEmail(email))
@@ -87,20 +138,48 @@ const incrementMemoryTokenVersion = (userId) => {
   user.token_version = Number(user.token_version || 0) + 1
 }
 
-const createDatabaseSession = async (user, sessionId = createOpaqueId('session'), metadata) => {
-  const refreshToken = createRefreshTokenValue()
-  const tokenHash = refreshTokenHash(refreshToken)
-  const context = sessionMetadata(metadata)
-  await query(
-    `insert into refresh_tokens (tenant_id, user_id, session_id, token_hash, expires_at, ip_masked, device_label, user_agent, last_seen_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, now())`,
-    [user.tenantId, String(user.id), sessionId, tokenHash, refreshExpiresAt(), context.ipMasked, context.deviceLabel, context.userAgent]
-  )
-  return { refreshToken, sessionId }
+const canStartTenantSession = async (user, client = null) =>
+  user.role === 'owner' || (await resolveTenantEntitlement(user.tenantId, client, user)).planCode !== 'free'
+
+const assertTenantSessionAccess = async (user, client = null) => {
+  if (await canStartTenantSession(user, client)) return
+  const error = new Error('No plano FREE, somente o Owner pode acessar esta empresa. O acesso dos demais membros sera restabelecido quando o plano PRO estiver ativo.')
+  error.code = 'subscription_member_blocked'
+  throw error
 }
 
-export const createSession = async (user, sessionId, metadata) =>
-  hasDatabase ? createDatabaseSession(user, sessionId, metadata) : createMemorySession(user, sessionId, metadata)
+const createDatabaseSession = async (user, sessionId = createOpaqueId('session'), metadata, existingClient) => {
+  const create = async (client) => {
+    // O papel recebido pode ter vindo de um desafio MFA ou de uma leitura anterior.
+    // A emissao usa a identidade e a associacao atuais, inclusive para a excecao de desenvolvedor.
+    const result = await client.query(
+      `select u.id, u.tenant_id, u.name, u.email, tm.role,
+      case when u.role = 'platform_super_admin' then u.role else '' end as platform_role,
+      u.status, u.token_version
+     from users u
+     join tenant_memberships tm on tm.tenant_id = u.tenant_id and tm.user_id = u.id
+     where u.id::text = $1 and u.tenant_id = $2 and u.status = 'active' and tm.status = 'active'
+     limit 1`,
+      [String(user.id), user.tenantId]
+    )
+    if (!result.rows[0]) throw new Error('Sessao invalida ou expirada')
+    const currentUser = publicUser(result.rows[0])
+    await assertTenantSessionAccess(currentUser, client)
+    const refreshToken = createRefreshTokenValue()
+    const tokenHash = refreshTokenHash(refreshToken)
+    const context = sessionMetadata(metadata)
+    await client.query(
+      `insert into refresh_tokens (tenant_id, user_id, session_id, token_hash, expires_at, ip_masked, device_label, user_agent, last_seen_at)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, now())`,
+      [currentUser.tenantId, String(currentUser.id), sessionId, tokenHash, refreshExpiresAt(), context.ipMasked, context.deviceLabel, context.userAgent]
+    )
+    return { refreshToken, sessionId, user: currentUser }
+  }
+  return existingClient ? create(existingClient) : withTenant(user.tenantId, create)
+}
+
+export const createSession = async (user, sessionId, metadata, client) =>
+  hasDatabase ? createDatabaseSession(user, sessionId, metadata, client) : createMemorySession(user, sessionId, metadata)
 
 export const validateAccessPayload = async (payload) => {
   if (!payload?.sub || !payload?.tenantId || !payload?.sid) return null
@@ -138,7 +217,9 @@ export const validateAccessPayload = async (payload) => {
     [payload.sub, payload.tenantId, Number(payload.tokenVersion || 0), payload.sid]
   )
 
-  return result.rows[0] ? publicUser(result.rows[0]) : null
+  if (!result.rows[0]) return null
+  const user = publicUser(result.rows[0])
+  return await canStartTenantSession(user) ? user : null
 }
 
 export const rotateRefreshToken = async (refreshToken, metadata) => {
@@ -342,10 +423,13 @@ export const loginOrRegisterGoogleUser = async ({ subject, email, name, company,
   )
   if (existing.rows[0]) {
     const row = existing.rows[0]
-    await query('update users set google_subject = $1, email_verified_at = coalesce(email_verified_at, now()), updated_at = now() where id = $2', [subject, row.id])
+    if (row.status !== 'active') throw new Error('Esta conta nao possui uma empresa ativa.')
     const membership = await tenantQuery(row.tenant_id, 'select role, status from tenant_memberships where tenant_id = $1 and user_id = $2 limit 1', [row.tenant_id, row.id])
     if (!membership.rows[0] || membership.rows[0].status !== 'active') throw new Error('Esta conta nao possui uma empresa ativa.')
-    return publicUser({ ...row, role: membership.rows[0].role })
+    const user = publicUser({ ...row, role: membership.rows[0].role })
+    await assertTenantSessionAccess(user)
+    await query('update users set google_subject = $1, email_verified_at = coalesce(email_verified_at, now()), updated_at = now() where id = $2', [subject, row.id])
+    return user
   }
 
   const tenantId = createOpaqueId('tenant')
@@ -397,6 +481,8 @@ export const loginUser = async ({ email, password }) => {
   )
   const membership = membershipResult.rows[0]
   if (!membership || membership.status !== 'active') throw new Error('E-mail ou senha invalidos.')
+  const sessionUser = publicUser({ ...user, role: membership.role })
+  await assertTenantSessionAccess(sessionUser)
 
   if (!user.email_hash || user.email_hash !== emailHash || user.email === normalizedEmail) {
     await query(
@@ -406,7 +492,7 @@ export const loginUser = async ({ email, password }) => {
     )
   }
 
-  return publicUser({ ...user, role: membership.role })
+  return sessionUser
 }
 
 export const createAuthEmailToken = async (userId, purpose) => {
@@ -414,13 +500,48 @@ export const createAuthEmailToken = async (userId, purpose) => {
   const tokenHash = authTokenHash(token)
   const expiresAt = authTokenExpiresAt()
   if (!hasDatabase) {
-    for (const [hash, entry] of memoryAuthTokens) if (entry.userId === String(userId) && entry.purpose === purpose && !entry.consumedAt) entry.consumedAt = new Date()
-    memoryAuthTokens.set(tokenHash, { userId: String(userId), purpose, expiresAt, consumedAt: null })
+    if (purpose !== 'verify_email') {
+      for (const entry of memoryAuthTokens.values()) if (entry.userId === String(userId) && entry.purpose === purpose && !entry.consumedAt) entry.consumedAt = new Date()
+    }
+    memoryAuthTokens.set(tokenHash, { userId: String(userId), purpose, expiresAt, consumedAt: null, createdAt: new Date() })
     return { token, expiresAt }
   }
-  await query('update auth_email_tokens set consumed_at = now() where user_id = $1 and purpose = $2 and consumed_at is null', [String(userId), purpose])
+  if (purpose !== 'verify_email') await query('update auth_email_tokens set consumed_at = now() where user_id = $1 and purpose = $2 and consumed_at is null', [String(userId), purpose])
   await query('insert into auth_email_tokens (token_hash, user_id, purpose, expires_at) values ($1, $2, $3, $4)', [tokenHash, String(userId), purpose, expiresAt])
   return { token, expiresAt }
+}
+
+// Cadastro e reenvio compartilham a reserva antes de chamar o provedor.
+// Tokens anteriores continuam validos ate expirar ou serem consumidos.
+export const createEmailVerificationToken = async (userId) => {
+  if (!hasDatabase) {
+    const user = memoryUsersById.get(String(userId))
+    if (!user || user.status !== 'active' || user.email_verified_at) return null
+    const now = Date.now()
+    if ([...memoryAuthTokens.values()].some(entry => entry.userId === String(userId)
+      && entry.purpose === 'verify_email' && entry.createdAt?.getTime() > now - 60_000)) return null
+    const token = `auth_${randomBytes(32).toString('base64url')}`
+    const expiresAt = authTokenExpiresAt()
+    memoryAuthTokens.set(authTokenHash(token), { userId: String(userId), purpose: 'verify_email', expiresAt, consumedAt: null, createdAt: new Date(now) })
+    return { token, expiresAt, email: decryptField(user.email) }
+  }
+  const lookup = await query('select tenant_id from users where id::text = $1 and status = \'active\' limit 1', [String(userId)])
+  const tenantId = lookup.rows[0]?.tenant_id
+  if (!tenantId) return null
+  return withTenant(tenantId, async client => {
+    const result = await client.query('select email, email_verified_at, status from users where id::text = $1 and tenant_id = $2 for update', [String(userId), tenantId])
+    const user = result.rows[0]
+    if (!user || user.status !== 'active' || user.email_verified_at) return null
+    const recent = await client.query(`select 1 from auth_email_tokens
+      where user_id = $1 and purpose = 'verify_email'
+        and created_at > clock_timestamp() - interval '60 seconds' limit 1`, [String(userId)])
+    if (recent.rows.length) return null
+    const token = `auth_${randomBytes(32).toString('base64url')}`
+    const expiresAt = authTokenExpiresAt()
+    await client.query(`insert into auth_email_tokens (token_hash, user_id, purpose, expires_at, created_at)
+      values ($1, $2, 'verify_email', $3, clock_timestamp())`, [authTokenHash(token), String(userId), expiresAt])
+    return { token, expiresAt, email: decryptField(user.email) }
+  })
 }
 
 export const consumeAuthEmailToken = async (token, purpose) => {
@@ -481,12 +602,14 @@ export const resetUserPassword = async (userId, newPassword) => {
   const passwordError = validatePasswordPolicy(newPassword)
   if (passwordError) throw new Error(passwordError)
   if (!hasDatabase) {
-    const stored = memoryUsersById.get(String(userId))
-    if (!stored) throw new Error('Usuario nao encontrado.')
-    stored.password_hash = hashPassword(newPassword)
-    revokeAllMemoryUserSessions(userId)
-    incrementMemoryTokenVersion(userId)
-    return publicUser(stored)
+    return withMemoryMfaLock(userId, async () => {
+      const stored = memoryUsersById.get(String(userId))
+      if (!stored) throw new Error('Usuario nao encontrado.')
+      stored.password_hash = hashPassword(newPassword)
+      revokeAllMemoryUserSessions(userId)
+      incrementMemoryTokenVersion(userId)
+      return publicUser(stored)
+    })
   }
   const tokenVersion = await query(`update users set password_hash = $1, token_version = token_version + 1, updated_at = now() where id::text = $2 and status = 'active' returning id, tenant_id, name, email, role, case when role = 'platform_super_admin' then role else '' end as platform_role, status, token_version`, [hashPassword(newPassword), String(userId)])
   if (!tokenVersion.rows[0]) throw new Error('Usuario nao encontrado.')
@@ -521,13 +644,36 @@ export const createMfaSetup = (email) => {
 
 export const enableUserMfa = async (userId, secret, code) => {
   if (!verifyTotpCode(secret, code)) throw new Error('Codigo MFA invalido.')
-  if (!hasDatabase) { memoryMfa.set(String(userId), { secret }); return }
-  await query(`insert into user_mfa (user_id, secret, enabled) values ($1, $2, true) on conflict (user_id) do update set secret = excluded.secret, enabled = true, updated_at = now()`, [String(userId), encryptField(secret)])
+  if (!hasDatabase) {
+    return withMemoryMfaLock(userId, async () => {
+      if (memoryMfa.has(String(userId))) throw new Error('MFA ja esta ativado. Desative-o antes de configurar outro autenticador.')
+      await invalidateMfaTokens(userId)
+      memoryMfa.set(String(userId), { secret })
+    })
+  }
+  const user = await findActiveUserById(userId)
+  if (!user) throw recoveryError()
+  await withTenant(user.tenantId, async client => {
+    const result = await client.query(`insert into user_mfa (user_id, secret, enabled) values ($1, $2, true) on conflict (user_id) do update set secret = excluded.secret, enabled = true, updated_at = now() where not user_mfa.enabled returning user_id`, [String(userId), encryptField(secret)])
+    if (!result.rowCount) throw new Error('MFA ja esta ativado. Desative-o antes de configurar outro autenticador.')
+    await invalidateMfaTokens(userId, client)
+  })
 }
 
-export const disableUserMfa = async (userId) => {
-  if (!hasDatabase) { memoryMfa.delete(String(userId)); return }
-  await query('delete from user_mfa where user_id = $1', [String(userId)])
+export const disableUserMfa = async (userId, proof = {}) => {
+  const user = await findActiveUserById(userId)
+  if (!user) throw recoveryError()
+  return withMfaLock(user, async (client, secret) => {
+    let passwordHash = memoryUsersById.get(String(userId))?.password_hash
+    if (client) passwordHash = (await client.query("select password_hash from users where id::text = $1 and tenant_id = $2 and status = 'active'", [String(userId), user.tenantId])).rows[0]?.password_hash
+    const confirmed = (Boolean(proof.currentPassword) && verifyPassword(String(proof.currentPassword), passwordHash || '')) || verifyTotpCode(secret, proof.code)
+    if (!confirmed) await consumeRecoveryProof(userId, proof.recoveryCode, client)
+    await invalidateMfaTokens(userId, client)
+    if (client) {
+      await client.query('delete from user_mfa where user_id = $1', [String(userId)])
+      await writeAuditEvent(user.tenantId, { action: 'mfa.disabled', actorType: 'user', actorId: userId, entityType: 'user', entityId: String(userId) }, client)
+    } else memoryMfa.delete(String(userId))
+  }, { privileged: true })
 }
 
 export const verifyUserCurrentPassword = async (userId, password) => {
@@ -547,7 +693,26 @@ export const isUserMfaEnabled = async (userId) => {
   return Boolean(result.rowCount)
 }
 
-export const createMfaChallenge = async (userId) => createAuthEmailToken(userId, 'mfa_login')
+export const createMfaChallenge = async (userId, expectedTokenVersion) => {
+  if (!Number.isSafeInteger(expectedTokenVersion) || expectedTokenVersion < 0) throw new Error('Token invalido ou expirado.')
+  const user = await findActiveUserById(userId)
+  if (!user) throw recoveryError()
+  const tokenVersion = expectedTokenVersion
+  return withMfaLock(user, async client => {
+    // The stored hash authenticates the version suffix as part of the opaque
+    // token. A caller cannot upgrade an old challenge to a new version.
+    const token = `auth_${randomBytes(32).toString('base64url')}.${tokenVersion}`
+    const expiresAt = authTokenExpiresAt()
+    if (!client) {
+      for (const entry of memoryAuthTokens.values()) if (entry.userId === String(userId) && entry.purpose === 'mfa_login' && !entry.consumedAt) entry.consumedAt = new Date()
+      memoryAuthTokens.set(authTokenHash(token), { userId: String(userId), purpose: 'mfa_login', expiresAt, consumedAt: null, createdAt: new Date() })
+      return { token, expiresAt }
+    }
+    await client.query("update auth_email_tokens set consumed_at = clock_timestamp() where user_id = $1 and purpose = 'mfa_login' and consumed_at is null", [String(userId)])
+    await client.query("insert into auth_email_tokens (token_hash, user_id, purpose, expires_at) values ($1, $2, 'mfa_login', $3)", [authTokenHash(token), String(userId), expiresAt])
+    return { token, expiresAt }
+  }, { tokenVersion })
+}
 
 export const consumeMfaChallenge = async (token) => consumeAuthEmailToken(token, 'mfa_login')
 
@@ -560,6 +725,83 @@ export const verifyUserMfa = async (userId, code) => {
   return Boolean(secret && verifyTotpCode(secret, code))
 }
 
+export const userMfaRecoveryStatus = async user => {
+  if (!hasDatabase) {
+    const entries = [...memoryAuthTokens.values()].filter(entry => entry.userId === String(user.id) && entry.purpose === recoveryPurpose && !entry.consumedAt && entry.expiresAt > new Date())
+    return { remaining: entries.length, expiresAt: entries[0]?.expiresAt.toISOString() || null }
+  }
+  const result = await tenantQuery(user.tenantId, "select count(*)::int as remaining, max(expires_at) as expires_at from auth_email_tokens where user_id = $1 and purpose = 'mfa_recovery' and consumed_at is null and expires_at > clock_timestamp()", [String(user.id)])
+  return { remaining: result.rows[0].remaining, expiresAt: result.rows[0].expires_at?.toISOString() || null }
+}
+
+export const rotateUserMfaRecoveryCodes = async (user, code) => withMfaLock(user, async (client, secret) => {
+  if (!verifyTotpCode(secret, code)) throw recoveryError()
+  const codes = Array.from({ length: 10 }, () => randomBytes(16).toString('hex').match(/.{8}/g).join('-'))
+  const expiresAt = new Date(Date.now() + 365 * 86400000)
+  if (client) {
+    await client.query("update auth_email_tokens set consumed_at = clock_timestamp() where user_id = $1 and purpose = 'mfa_recovery' and consumed_at is null", [String(user.id)])
+    for (const recoveryCode of codes) await client.query("insert into auth_email_tokens (token_hash, user_id, purpose, expires_at) values ($1, $2, 'mfa_recovery', $3)", [recoveryHash(user.id, recoveryCode), String(user.id), expiresAt])
+    await writeAuditEvent(user.tenantId, { action: 'mfa.recovery_codes.rotated', actorType: 'user', actorId: user.id, entityType: 'user', entityId: String(user.id), details: { count: 10 } }, client)
+  } else {
+    for (const entry of memoryAuthTokens.values()) if (entry.userId === String(user.id) && entry.purpose === recoveryPurpose && !entry.consumedAt) entry.consumedAt = new Date()
+    for (const recoveryCode of codes) memoryAuthTokens.set(recoveryHash(user.id, recoveryCode), { userId: String(user.id), purpose: recoveryPurpose, expiresAt, consumedAt: null, createdAt: new Date() })
+  }
+  return { codes, expiresAt: expiresAt.toISOString(), remaining: 10 }
+}, { privileged: true })
+
+const consumeRecoveryProof = async (userId, code, client) => {
+  if (!/^[a-f0-9]{32}$/.test(normalizeRecoveryCode(code))) throw recoveryError()
+  const tokenHash = recoveryHash(userId, code)
+  if (!client) {
+    const entry = memoryAuthTokens.get(tokenHash)
+    if (!entry || entry.userId !== String(userId) || entry.purpose !== recoveryPurpose || entry.consumedAt || entry.expiresAt <= new Date()) throw recoveryError()
+    return entry
+  }
+  const result = await client.query("update auth_email_tokens set consumed_at = clock_timestamp() where token_hash = $1 and user_id = $2 and purpose = 'mfa_recovery' and consumed_at is null and expires_at > clock_timestamp() returning user_id", [tokenHash, String(userId)])
+  if (!result.rowCount) throw recoveryError()
+}
+
+// The callback creates the session and cancels scheduled deletion with this
+// same client. Throwing rolls back both proofs, session and cancellation.
+export const completeMfaLogin = async ({ challengeToken, recoveryCode, code, resetMfa = false }, callback) => {
+  const version = /^auth_[A-Za-z0-9_-]{43}\.(\d+)$/.exec(String(challengeToken || ''))
+  if (!version || !Number.isSafeInteger(Number(version[1]))) throw new Error('Token invalido ou expirado.')
+  const tokenHash = authTokenHash(challengeToken)
+  const challenge = !hasDatabase ? memoryAuthTokens.get(tokenHash) : (await query("select user_id from auth_email_tokens where token_hash = $1 and purpose = 'mfa_login' and consumed_at is null and expires_at > clock_timestamp()", [tokenHash])).rows[0]
+  const userId = challenge?.userId || challenge?.user_id
+  const user = userId && await findActiveUserById(userId)
+  if (!user || (!hasDatabase && (challenge.purpose !== 'mfa_login' || challenge.consumedAt || challenge.expiresAt <= new Date()))) throw new Error('Token invalido ou expirado.')
+  return withMfaLock(user, async (client, secret) => {
+    if (client) {
+      const consumed = await client.query("update auth_email_tokens set consumed_at = clock_timestamp() where token_hash = $1 and user_id = $2 and purpose = 'mfa_login' and consumed_at is null and expires_at > clock_timestamp() returning user_id", [tokenHash, String(userId)])
+      if (!consumed.rowCount) throw new Error('Token invalido ou expirado.')
+    } else if (challenge.consumedAt || challenge.expiresAt <= new Date()) throw new Error('Token invalido ou expirado.')
+    let entry
+    try {
+      if ((recoveryCode && code) || typeof resetMfa !== 'boolean' || (resetMfa && !recoveryCode)) throw recoveryError()
+      entry = recoveryCode ? await consumeRecoveryProof(userId, recoveryCode, client) : null
+      if (!recoveryCode && !verifyTotpCode(secret, code)) throw recoveryError()
+    } catch (error) {
+      if (error.code !== 'mfa_proof_invalid') throw error
+      // Preserve the original one-attempt challenge contract, while keeping
+      // valid proofs retryable when a later session/audit operation fails.
+      if (!client) challenge.consumedAt = new Date()
+      return { invalidProof: true }
+    }
+    const result = await callback(user, client)
+    if (client && recoveryCode) await writeAuditEvent(user.tenantId, { action: 'mfa.recovery_code.used', actorType: 'user', actorId: userId, entityType: 'user', entityId: String(userId) }, client)
+    if (resetMfa) {
+      await invalidateMfaTokens(userId, client)
+      if (client) {
+        await client.query('delete from user_mfa where user_id = $1', [String(userId)])
+        await writeAuditEvent(user.tenantId, { action: 'mfa.disabled', actorType: 'user', actorId: userId, entityType: 'user', entityId: String(userId), details: { recoveryLogin: true } }, client)
+      } else memoryMfa.delete(String(userId))
+    }
+    if (!client) { if (entry) entry.consumedAt = new Date(); challenge.consumedAt = new Date() }
+    return result
+  }, { login: true, tokenVersion: Number(version[1]) })
+}
+
 export const changeUserPassword = async (user, { currentPassword, newPassword }) => {
   const current = String(currentPassword || '')
   const passwordError = validatePasswordPolicy(newPassword)
@@ -569,13 +811,15 @@ export const changeUserPassword = async (user, { currentPassword, newPassword })
   if (current === String(newPassword || '')) throw new Error('A nova senha deve ser diferente da senha atual.')
 
   if (!hasDatabase) {
-    const stored = memoryUsersById.get(String(user.id))
-    if (!stored || !verifyPassword(current, stored.password_hash)) throw new Error('Senha atual invalida.')
+    return withMemoryMfaLock(user.id, async () => {
+      const stored = memoryUsersById.get(String(user.id))
+      if (!stored || !verifyPassword(current, stored.password_hash)) throw new Error('Senha atual invalida.')
 
-    stored.password_hash = hashPassword(newPassword)
-    revokeAllMemoryUserSessions(stored.id)
-    incrementMemoryTokenVersion(stored.id)
-    return { ...publicUser(stored), tokenVersion: stored.token_version }
+      stored.password_hash = hashPassword(newPassword)
+      revokeAllMemoryUserSessions(stored.id)
+      incrementMemoryTokenVersion(stored.id)
+      return { ...publicUser(stored), tokenVersion: stored.token_version }
+    })
   }
 
   return withTenant(user.tenantId, async (client) => {
@@ -589,13 +833,14 @@ export const changeUserPassword = async (user, { currentPassword, newPassword })
     const stored = result.rows[0]
     if (!stored || !verifyPassword(current, stored.password_hash)) throw new Error('Senha atual invalida.')
 
-    const tokenVersion = Number(stored.token_version || 0) + 1
-    await client.query(
+    const updated = await client.query(
       `update users
-          set password_hash = $1, token_version = $2, updated_at = now()
-        where id::text = $3 and tenant_id = $4`,
-      [hashPassword(newPassword), tokenVersion, String(user.id), String(user.tenantId)]
+          set password_hash = $1, token_version = token_version + 1, updated_at = now()
+        where id::text = $2 and tenant_id = $3
+        returning token_version`,
+      [hashPassword(newPassword), String(user.id), String(user.tenantId)]
     )
+    const tokenVersion = Number(updated.rows[0].token_version)
     await client.query(
       `update refresh_tokens
           set revoked_at = coalesce(revoked_at, now())
@@ -667,8 +912,11 @@ export const revokeUserSession = async (user, sessionId) => {
 export const revokeAllUserSessions = async (user) => {
   if (!hasDatabase) throw new Error('Sessoes requerem DATABASE_URL.')
   await withTenant(user.tenantId, async (client) => {
-    await client.query(`update refresh_tokens set revoked_at = coalesce(revoked_at, now()) where tenant_id = $1 and user_id = $2 and revoked_at is null`, [user.tenantId, String(user.id)])
+    // Serialize with challenge issuance/completion before the refresh scan.
+    // Keep users -> refresh order, also used by password changes and deletion.
+    await client.query('select user_id from user_mfa where user_id = $1 for update', [String(user.id)])
     await client.query(`update users set token_version = token_version + 1, updated_at = now() where id::text = $1`, [String(user.id)])
+    await client.query(`update refresh_tokens set revoked_at = coalesce(revoked_at, now()) where tenant_id = $1 and user_id = $2 and revoked_at is null`, [user.tenantId, String(user.id)])
     await writeAuditEvent(user.tenantId, { action: 'sessions.revoked_all', actorType: 'user', actorId: user.id, entityType: 'session', entityId: String(user.id) }, client)
   })
 }

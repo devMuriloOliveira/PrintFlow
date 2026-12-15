@@ -4,6 +4,7 @@ import { navigateTo } from '#app'
 
 const { filaments, createItem, updateItem } = useAppData()
 const { notify } = useUi()
+const subscription = useSubscriptionAccess()
 const route = useRoute()
 const saving = ref(false)
 const form = reactive({ name: '', maker: '', material: 'PLA', type: '1.75 mm', color: '', colorHex: '#111827', initial: 1000, remaining: 1000, cost: 0, supplier: '', date: '', minStock: 300, status: 'Em estoque' })
@@ -48,9 +49,16 @@ const save = async (again = false) => {
     if (isEditing.value) await updateItem('filaments', payload)
     else await createItem('filaments', payload)
     notify(isEditing.value ? 'Filamento atualizado com sucesso.' : 'Filamento cadastrado com sucesso.')
-    if (again) return reset()
+    if (again) {
+      await subscription.load(true)
+      return reset()
+    }
     navigateTo('/estoque?secao=filamentos')
   } catch (error: any) {
+    if (await subscription.refreshAfterLimitError(error)) {
+      notify('Limite de filamentos do plano FREE atingido.', 'info')
+      return
+    }
     notify(error?.data?.error || error?.message || 'Não foi possível salvar o filamento.')
   } finally {
     saving.value = false
@@ -65,6 +73,7 @@ const cancel = () => {
   <div>
     <div class="breadcrumb"><span>Filamentos</span><UiIcon name="chevron" :size="12" /><strong>{{ isEditing ? 'Editar Filamento' : 'Novo Filamento' }}</strong></div>
     <PageHeader :title="isEditing ? 'Editar Filamento' : 'Novo Filamento'" :subtitle="isEditing ? 'Atualize estoque, custo e dados do rolo.' : 'Cadastre um novo rolo de filamento e acompanhe automaticamente seu estoque e custo por grama.'" />
+    <PlanLimitNotice v-if="!isEditing" resource="filaments" label="filamentos" remaining-text="Os filamentos existentes e suas movimentações continuam disponíveis para consulta e edição." />
     <div class="split-layout split-layout--filament-form">
       <form @submit.prevent="save(false)">
         <div class="form-card">
