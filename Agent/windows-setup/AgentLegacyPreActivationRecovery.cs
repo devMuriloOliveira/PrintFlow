@@ -163,7 +163,12 @@ internal static class AgentLegacyPreActivationRecovery
     private static SqliteConnection OpenDatabase(string path, SqliteOpenMode mode)
     {
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-        { DataSource = path, Mode = mode, Pooling = false, DefaultTimeout = 1 }.ToString());
+        {
+            // Snapshot bytes are pinned and sidecars were rejected above. Read
+            // them without creating WAL/SHM files or changing the recovery input.
+            DataSource = mode == SqliteOpenMode.ReadOnly ? new Uri(Path.GetFullPath(path)).AbsoluteUri + "?immutable=1" : path,
+            Mode = mode, Cache = SqliteCacheMode.Private, Pooling = false, DefaultTimeout = 1
+        }.ToString());
         try { connection.Open(); return connection; }
         catch { connection.Dispose(); throw; }
     }

@@ -149,7 +149,12 @@ internal sealed class AgentLegacyAssistedTransition : IDisposable
         foreach (var suffix in new[] { "-wal", "-shm", "-journal" })
             if (Path.Exists(snapshotPath + suffix)) throw new InvalidDataException("Snapshot de recuperacao contem sidecar.");
         using (var database = new SqliteConnection(new SqliteConnectionStringBuilder
-               { DataSource = snapshotPath, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()))
+               {
+                   // The pinned snapshot is consolidated and immutable. A normal
+                   // read-only WAL connection creates sidecars during inspection.
+                   DataSource = new Uri(Path.GetFullPath(snapshotPath)).AbsoluteUri + "?immutable=1",
+                   Mode = SqliteOpenMode.ReadOnly, Cache = SqliteCacheMode.Private, Pooling = false
+               }.ToString()))
         {
             database.Open();
             using var query = database.CreateCommand();

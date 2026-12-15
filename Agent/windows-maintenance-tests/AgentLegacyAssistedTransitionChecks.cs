@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using FilaAgent.Runtime;
 using FilaAgent.Setup;
 using Microsoft.Data.Sqlite;
@@ -33,6 +34,7 @@ internal static class AgentLegacyAssistedTransitionChecks
                 var fixture = Create(Path.Combine(root, boundary));
                 KillAt(fixture.Root, boundary);
                 var forward = boundary == "activation-authorized";
+                var snapshotHash = SHA256.HashData(File.ReadAllBytes(fixture.Snapshot));
                 if (boundary == "before-retirement") Check(File.Exists(fixture.LegacyHost), "antes da aposentadoria o host legado permanece intacto");
                 else Check(!File.Exists(fixture.LegacyHost), "nenhum host antigo permanece em " + boundary);
                 if (boundary is "candidate-guard-persisted" or "candidate-validated" or "activation-authorized")
@@ -52,6 +54,8 @@ internal static class AgentLegacyAssistedTransitionChecks
                     }
                     else
                     {
+                        Check(!new[] { "-wal", "-shm", "-journal" }.Any(suffix => Path.Exists(fixture.Snapshot + suffix)), "leitura do snapshot WAL nao cria sidecars em " + boundary);
+                        Check(snapshotHash.SequenceEqual(SHA256.HashData(File.ReadAllBytes(fixture.Snapshot))), "recuperacao preserva bytes do snapshot WAL em " + boundary);
                         Check(Version(fixture.Database) == 8, "reversao devolve schema8 em " + boundary);
                         Check(File.ReadAllText(Path.Combine(fixture.Installation, "support.dll")) == "legacy-support", "reversao recupera DLL original em " + boundary);
                         Check(Directory.Exists(Path.Combine(fixture.Installation, "empty", "nested")), "reversao recupera diretorios vazios em " + boundary);
@@ -202,7 +206,7 @@ internal static class AgentLegacyAssistedTransitionChecks
         File.Copy(Path.Combine(Environment.SystemDirectory, "cmd.exe"), fixture.LegacyHost);
         File.WriteAllText(Path.Combine(fixture.Installation, "support.dll"), "legacy-support");
         File.WriteAllText(Path.Combine(fixture.Installation, "package.json"), "{\"version\":\"0.1.37\"}");
-        Execute(fixture.Database, AgentLegacyUpdatePreflightChecks.Schema8);
+        Execute(fixture.Database, "PRAGMA journal_mode=WAL;" + AgentLegacyUpdatePreflightChecks.Schema8);
         return fixture;
     }
 

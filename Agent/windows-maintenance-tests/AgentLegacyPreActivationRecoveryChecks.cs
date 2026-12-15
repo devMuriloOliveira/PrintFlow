@@ -153,7 +153,7 @@ internal static class AgentLegacyPreActivationRecoveryChecks
         File.Delete(Path.Combine(fixture.Installation, "support.dll"));
         File.Delete(Path.Combine(fixture.Installation, "a-host.exe"));
         File.Delete(Path.Combine(fixture.Installation, "runtime", "b-node.exe"));
-        Execute(fixture.Snapshot, "PRAGMA user_version=8; CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('legacy-committed');");
+        Execute(fixture.Snapshot, "PRAGMA journal_mode=WAL; PRAGMA user_version=8; CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('legacy-committed');");
         Execute(fixture.Database, "PRAGMA user_version=11; CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('candidate-only');");
         using var journal = AgentLegacyTransitionJournal.Create(fixture.Journal, fixture.Installation, fixture.Evacuation, fixture.Backup, fixture.Data);
         journal.Advance(AgentLegacyTransitionPhase.EvacuationStarted);
