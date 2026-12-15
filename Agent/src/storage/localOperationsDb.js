@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
 
 import {
   getAgentLocalPaths
@@ -372,8 +373,9 @@ export const createLocalOperationsDb = (
   const insertProductionMetric = database.prepare(`
     insert into production_metrics (print_job_id, idempotency_key, payload_json, created_at)
     values (?, ?, ?, ?)
-    on conflict (idempotency_key) do update set payload_json = excluded.payload_json
+    on conflict (idempotency_key) do nothing
   `)
+  const findProductionMetric = database.prepare('select id, print_job_id, payload_json, status from production_metrics where idempotency_key = ?')
   const listProductionMetrics = database.prepare(`
     select id, print_job_id, idempotency_key, payload_json, created_at, attempts, next_retry_at, last_error, status
       from production_metrics where status = 'pending' and (next_retry_at is null or next_retry_at <= ?) order by id asc limit ?
@@ -398,6 +400,8 @@ export const createLocalOperationsDb = (
   const deleteProductionJobMonitor = database.prepare(
     'delete from production_job_monitors where print_job_id = ?'
   )
+  const findProductionJobMonitor = database.prepare('select command_id from production_job_monitors where print_job_id = ?')
+  const deleteMatchingProductionJobMonitor = database.prepare('delete from production_job_monitors where print_job_id = ? and command_id = ?')
 
   const upsertLocalState =
     database.prepare(
@@ -598,7 +602,8 @@ export const createLocalOperationsDb = (
       recordResult(
         command.command_id,
         {
-          success: false,
+          success: command.command_type === 'start_print',
+          ...(command.command_type === 'start_print' ? { result: { started: false, startConfirmation: 'unconfirmed' } } : {}),
           error:
             'Comando interrompido por reinicio do Fila Agent. A execucao nao foi repetida por seguranca.',
           code:
@@ -610,6 +615,54 @@ export const createLocalOperationsDb = (
     }
 
     return interrupted.length
+  }
+
+  const queueProductionMetrics = ({ printJobId, payload } = {}) => {
+    const id = String(printJobId || '').trim()
+    const key = String(payload?.idempotencyKey || '').trim()
+    if (!id || !key) throw new Error('Production metric idempotente invalida.')
+    const serialized = JSON.stringify(payload)
+    insertProductionMetric.run(id, key, serialized, now())
+    const existing = findProductionMetric.get(key)
+    if (!existing || existing.print_job_id !== id || !isDeepStrictEqual(JSON.parse(existing.payload_json), JSON.parse(serialized))) {
+      throw new Error('Conflito com captura de Production Job ja persistida.')
+    }
+    return Number(existing.id)
+  }
+
+  const queueProductionJobCompletion = ({ printJobId, commandId, payload } = {}) => {
+    const jobId = String(printJobId || '').trim()
+    const id = requiredCommandId(commandId)
+    const key = `agent-${id}-completion`
+    database.exec('begin immediate')
+    try {
+      const monitor = findProductionJobMonitor.get(jobId)
+      if (!monitor) throw new Error('Monitor de Production Job nao encontrado.')
+      if (monitor.command_id !== id) throw new Error('Comando do monitor de Production Job divergente.')
+      const existing = findProductionMetric.get(key)
+      if (existing) {
+        const stored = JSON.parse(existing.payload_json)
+        if (existing.print_job_id !== jobId || stored?.idempotencyKey !== key ||
+          (stored.commandId != null && stored.commandId !== id) || !['completed', 'cancelled', 'failed'].includes(stored.status)) {
+          throw new Error('Conflito com captura de Production Job ja persistida.')
+        }
+      }
+      if (payload !== undefined) {
+        if (payload?.commandId !== id || payload?.idempotencyKey !== key || !['completed', 'cancelled', 'failed'].includes(payload?.status)) {
+          throw new Error('Captura terminal de Production Job invalida para o comando.')
+        }
+        queueProductionMetrics({ printJobId: jobId, payload })
+      } else if (!existing) {
+        database.exec('commit')
+        return null
+      }
+      deleteMatchingProductionJobMonitor.run(jobId, id)
+      database.exec('commit')
+      return { queued: true }
+    } catch (error) {
+      try { database.exec('rollback') } catch { /* SQLite pode ter revertido a transacao automaticamente. */ }
+      throw error
+    }
   }
 
   return {
@@ -713,12 +766,8 @@ export const createLocalOperationsDb = (
         Number(eventId)
       )
     },
-    queueProductionMetrics: ({ printJobId, payload } = {}) => {
-      const id = String(printJobId || '').trim()
-      const key = String(payload?.idempotencyKey || '').trim()
-      if (!id || !key) throw new Error('Production metric idempotente invalida.')
-      return Number(insertProductionMetric.run(id, key, JSON.stringify(payload), now()).lastInsertRowid)
-    },
+    queueProductionMetrics,
+    queueProductionJobCompletion,
     listPendingProductionMetrics: (limit = 20, asOf = now()) => listProductionMetrics.all(String(asOf), Math.max(1, Math.min(100, Number(limit) || 20))).map((item) => ({
       id: Number(item.id),
       printJobId: item.print_job_id,

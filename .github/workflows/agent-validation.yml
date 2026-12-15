@@ -1,0 +1,114 @@
+name: Agent Upgrade Validation
+
+# Disposable validation only. This workflow never creates a release or tag.
+# Both assisted legacy recovery and signed automatic updates must pass.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'feature/Alex'
+
+permissions:
+  contents: read
+
+env:
+  FILA_AGENT_NODE_VERSION: '24.19.0'
+  FILA_AGENT_UPGRADE_BASELINE_TAG: 'agent-v0.1.37'
+  FILA_AGENT_MINIMUM_SUPPORTED_VERSION: '0.1.10'
+
+jobs:
+  validate:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/feature/Alex')
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Require disposable hosted Windows runner
+        shell: cmd
+        run: |
+          if not "%GITHUB_ACTIONS%"=="true" exit /b 1
+          if not "%RUNNER_ENVIRONMENT%"=="github-hosted" exit /b 1
+          if not "%RUNNER_OS%"=="Windows" exit /b 1
+          if not "%GITHUB_EVENT_NAME%"=="workflow_dispatch" if not "%GITHUB_EVENT_NAME%"=="push" exit /b 1
+          if "%GITHUB_EVENT_NAME%"=="push" if not "%GITHUB_REF%"=="refs/heads/feature/Alex" exit /b 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.FILA_AGENT_NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: Agent/package-lock.json
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Validate source and derive local candidate metadata
+        shell: cmd
+        run: |
+          node -e "const a=require('node:assert/strict');const fs=require('node:fs');const cp=require('node:child_process');a.equal(cp.execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),process.env.GITHUB_SHA);const v=require('./Agent/package.json').version;a.match(v,/^\d+\.\d+\.\d+$/);fs.appendFileSync(process.env.GITHUB_ENV,'FILA_AGENT_RELEASE_TAG=agent-v'+v+'\n');" || exit /b 1
+          dotnet build Agent\windows-release-tool\FilaAgent.ReleaseTool.csproj --configuration Release || exit /b 1
+          node scripts\validate-agent-package.mjs || exit /b 1
+          node scripts\check-agent-release-contract.mjs || exit /b 1
+
+      - name: Install dependencies and test Agent
+        working-directory: Agent
+        shell: cmd
+        run: |
+          npm ci --omit=dev || exit /b 1
+          npm test || exit /b 1
+          dotnet run --project windows-runtime-tests\FilaAgent.Runtime.ContractTests.csproj --configuration Release || exit /b 1
+          dotnet run --project windows-maintenance-tests\FilaAgent.Maintenance.ContractTests.csproj --configuration Release || exit /b 1
+
+      - name: Build signed validation package
+        working-directory: Agent
+        shell: cmd
+        env:
+          FILA_AGENT_DEV_CERT_PFX_BASE64: ${{ secrets.FILA_AGENT_DEV_CERT_PFX_BASE64 || secrets.PRINTFLOW_AGENT_DEV_CERT_PFX_BASE64 }}
+          FILA_AGENT_DEV_CERT_PASSWORD: ${{ secrets.FILA_AGENT_DEV_CERT_PASSWORD || secrets.PRINTFLOW_AGENT_DEV_CERT_PASSWORD }}
+        run: |
+          dotnet windows-release-tool\bin\Release\net8.0\FilaAgent.ReleaseTool.dll package --output-dir dist --api-url https://api.example.invalid --sign-dev --require-persisted-certificate || exit /b 1
+          dotnet windows-release-tool\bin\Release\net8.0\FilaAgent.ReleaseTool.dll export-dev-certificate --output dist\Fila-Agent-Dev-Certificate.cer || exit /b 1
+          dotnet windows-release-tool\bin\Release\net8.0\FilaAgent.ReleaseTool.dll prepare-release --tag %FILA_AGENT_RELEASE_TAG% --minimum-supported-version %FILA_AGENT_MINIMUM_SUPPORTED_VERSION% || exit /b 1
+
+      - name: Download exact 0.1.37 baseline
+        working-directory: Agent
+        shell: cmd
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download %FILA_AGENT_UPGRADE_BASELINE_TAG% --repo %GITHUB_REPOSITORY% --pattern Fila-Agent-Setup.exe --pattern Fila-Agent-Windows.zip --dir dist\upgrade-baseline || exit /b 1
+
+      - name: Exercise installed 0.1.37 upgrade and rollback
+        working-directory: Agent
+        shell: cmd
+        run: >-
+          node test\windows-native-install-e2e.mjs
+          dist\Fila-Agent-Setup.exe
+          dist\Fila-Agent-Windows.zip
+          dist\upgrade-baseline\Fila-Agent-Setup.exe
+          dist\upgrade-baseline\Fila-Agent-Windows.zip
+          0.1.37
+
+      - name: Build synthetic signed maintenance baseline from candidate source
+        working-directory: Agent
+        shell: cmd
+        env:
+          FILA_AGENT_DEV_CERT_PFX_BASE64: ${{ secrets.FILA_AGENT_DEV_CERT_PFX_BASE64 || secrets.PRINTFLOW_AGENT_DEV_CERT_PFX_BASE64 }}
+          FILA_AGENT_DEV_CERT_PASSWORD: ${{ secrets.FILA_AGENT_DEV_CERT_PASSWORD || secrets.PRINTFLOW_AGENT_DEV_CERT_PASSWORD }}
+        run: node scripts\prepare-agent-signed-update-fixture.mjs || exit /b 1
+
+      - name: Exercise signed automatic update from synthetic maintenance baseline
+        working-directory: Agent
+        shell: cmd
+        run: >-
+          node test\windows-native-install-e2e.mjs
+          dist\Fila-Agent-Setup.exe
+          dist\Fila-Agent-Windows.zip
+          dist\signed-update-fixture\Fila-Agent-Test-Setup.exe
+          dist\signed-update-fixture\Fila-Agent-Test-Signed-Baseline.zip
+          0.1.36
+          dist

@@ -58,7 +58,7 @@ export const monitorPrintJobCompletion = async ({ command, context, getStatus = 
       }
       if (!status) status = await getStatus(printer)
       const state = normalizeCompletionState(status)
-      if (state) return report(context.apiUrl, context.credentials, printJobId, { status: state, idempotencyKey: `agent-${command.id}-completion`, attemptNo: 1, ...measuredMetricsFromStatus({ status, startedAt }) })
+      if (state) return report(context.apiUrl, context.credentials, printJobId, { status: state, commandId: String(command.id), idempotencyKey: `agent-${command.id}-completion`, attemptNo: 1, ...measuredMetricsFromStatus({ status, startedAt }) })
       lastError = null
       nextPollDelay = getNextPollDelay({ status, pollMs, stablePollMs })
     } catch (error) {
@@ -69,4 +69,22 @@ export const monitorPrintJobCompletion = async ({ command, context, getStatus = 
     await wait(nextPollDelay)
   }
   throw new Error(`Monitoramento do Production Job ${printJobId} excedeu o limite de polling.${lastError?.message ? ` Ultimo erro: ${lastError.message}` : ''}`)
+}
+
+export const runPersistedProductionJobMonitor = async ({ monitor, context, operations, unpin, monitorCompletion = monitorPrintJobCompletion }) => {
+  const identity = { printJobId: monitor.printJobId, commandId: monitor.commandId }
+  const recovered = operations.queueProductionJobCompletion(identity)
+  const result = recovered || await monitorCompletion({
+    command: {
+      id: monitor.commandId,
+      payload: { printJobId: monitor.printJobId, printer: monitor.printer, startedAt: monitor.startedAt }
+    },
+    context,
+    report: async (_url, _credentials, printJobId, payload) => {
+      if (printJobId !== monitor.printJobId) throw new Error('Production Job divergente ao persistir captura terminal.')
+      return operations.queueProductionJobCompletion({ ...identity, payload })
+    }
+  })
+  if (!result?.skipped) await unpin(monitor.printJobId)
+  return result
 }

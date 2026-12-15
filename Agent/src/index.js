@@ -74,7 +74,7 @@ import {
 } from './cloud/commandRealtime.js'
 import {
   ensurePrinterConnectionForMonitor,
-  monitorPrintJobCompletion
+  runPersistedProductionJobMonitor
 } from './printing/productionJobMonitor.js'
 import {
   connectPrinter,
@@ -653,57 +653,15 @@ const maxPendingLocalOperations = Math.max(
 )
 let pendingQueueBlocked = false
 
-const reportProductionJobCompletion = async (
-  targetApiUrl,
-  targetCredentials,
-  printJobId,
-  payload
-) => {
-  try {
-    return await reportPrintJobMetrics(
-      targetApiUrl,
-      targetCredentials,
-      printJobId,
-      payload
-    )
-  } catch (error) {
-    localOperations.queueProductionMetrics({
-      printJobId,
-      payload
-    })
-
-    return {
-      queued: true,
-      error: error.message
-    }
-  }
-}
-
 const runProductionJobMonitor = (
   monitor
 ) => {
-  const command = {
-    id: monitor.commandId,
-    payload: {
-      printJobId: monitor.printJobId,
-      printer: monitor.printer,
-      startedAt: monitor.startedAt
-    }
-  }
-
-  void monitorPrintJobCompletion({
-    command,
+  void runPersistedProductionJobMonitor({
+    monitor,
     context: { apiUrl, credentials },
-    report: reportProductionJobCompletion
-  }).then(
-    async result => {
-      if (result?.skipped) return
-      await unpinPrintFileCacheByPrintJobId(monitor.printJobId)
-      localOperations.acknowledgeProductionJobMonitor(
-        monitor.printJobId
-      )
-    }
-  ).catch((error) => {
+    operations: localOperations,
+    unpin: unpinPrintFileCacheByPrintJobId
+  }).catch((error) => {
     console.error(
       '[ProductionJob] Falha ao reportar conclusao',
       {

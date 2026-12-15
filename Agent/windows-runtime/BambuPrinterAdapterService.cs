@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using FluentFTP;
 using MQTTnet;
@@ -37,7 +38,7 @@ public interface IBambuMqttClient : IAsyncDisposable
     event Action<BambuMqttMessage>? MessageReceived;
     event Action? Disconnected;
     Task ConnectAsync(BambuMqttConnectionOptions options, CancellationToken cancellationToken = default);
-    Task SubscribeAsync(string topic, int qos, CancellationToken cancellationToken = default);
+    Task<bool> SubscribeAsync(string topic, int qos, CancellationToken cancellationToken = default);
     Task PublishAsync(string topic, string payload, int qos, CancellationToken cancellationToken = default);
 }
 
@@ -82,10 +83,13 @@ public sealed record BambuPrinterStatus(
     string? File,
     JsonElement Raw);
 
-public sealed record BambuPrintResult(bool Success, bool Started, bool Uploaded, string RemotePath, string Command, bool Mock = false);
+public sealed record BambuPrintResult(bool Success, bool Started, bool Uploaded, string RemotePath, string Command, bool Mock = false, string? StartConfirmation = null);
 
 public sealed class BambuPrinterConnection
 {
+    private readonly object _statusSnapshotGate = new();
+    private JsonElement? _statusSnapshot;
+
     internal BambuPrinterConnection(BambuPrinterDescriptor printer, IBambuMqttClient? client, string accessCode, bool mock)
     {
         Printer = printer;
@@ -104,22 +108,115 @@ public sealed class BambuPrinterConnection
     internal string AccessCode { get; }
     internal string MockState { get; set; } = "IDLE";
     internal Action<BambuMqttMessage>? MessageHandler { get; set; }
-    internal Action<BambuPrinterStatus>? StatusUpdated;
+    internal Action<BambuPrinterStatus, bool>? StatusUpdated;
+    internal PendingBambuProjectFile? PendingProjectFile { get; set; }
     internal string ReportTopic => $"device/{Printer.Serial}/report";
     internal string RequestTopic => $"device/{Printer.Serial}/request";
 
-    internal void NotifyStatus(BambuPrinterStatus status)
+    internal bool TryUpdateStatusSnapshot(JsonElement payload, int? messageType, out JsonElement snapshot)
+    {
+        lock (_statusSnapshotGate)
+        {
+            if (messageType == 1)
+            {
+                if (_statusSnapshot is null)
+                {
+                    snapshot = default;
+                    return false;
+                }
+
+                try
+                {
+                    var previousPrint = _statusSnapshot.Value.GetProperty("print");
+                    var deltaPrint = payload.GetProperty("print");
+                    var hasPrimary = deltaPrint.TryGetProperty("gcode_state", out var primary);
+                    var hasAlternate = deltaPrint.TryGetProperty("print_status", out var alternate);
+                    var primaryValid = hasPrimary && primary.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(primary.GetString());
+                    var alternateValid = hasAlternate && alternate.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(alternate.GetString());
+                    if ((hasPrimary || hasAlternate) && !primaryValid && !alternateValid)
+                    {
+                        _statusSnapshot = null;
+                        snapshot = default;
+                        return false;
+                    }
+                    if (!hasPrimary && alternateValid &&
+                        previousPrint.TryGetProperty("gcode_state", out var previousState) &&
+                        previousState.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(previousState.GetString()) &&
+                        !string.Equals(alternate.GetString()!.Trim(), previousState.GetString()!.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        _statusSnapshot = null;
+                        snapshot = default;
+                        return false;
+                    }
+                    var current = JsonNode.Parse(_statusSnapshot.Value.GetRawText()) as JsonObject;
+                    var update = JsonNode.Parse(payload.GetRawText()) as JsonObject;
+                    if (current is null || update is null)
+                    {
+                        _statusSnapshot = null;
+                        snapshot = default;
+                        return false;
+                    }
+
+                    MergeJsonObject(current, update);
+                    snapshot = JsonSerializer.SerializeToElement(current);
+                    _statusSnapshot = snapshot;
+                    return true;
+                }
+                catch (JsonException)
+                {
+                    _statusSnapshot = null;
+                    snapshot = default;
+                    return false;
+                }
+            }
+
+            if (messageType is not null and not 0)
+            {
+                _statusSnapshot = null;
+                snapshot = default;
+                return false;
+            }
+
+            snapshot = payload.Clone();
+            _statusSnapshot = snapshot;
+            return true;
+        }
+    }
+
+    internal void InvalidateStatusSnapshot()
+    {
+        lock (_statusSnapshotGate) _statusSnapshot = null;
+    }
+
+    private static void MergeJsonObject(JsonObject target, JsonObject update)
+    {
+        foreach (var pair in update)
+        {
+            if (pair.Value is JsonObject updateObject && target[pair.Key] is JsonObject targetObject)
+            {
+                MergeJsonObject(targetObject, updateObject);
+            }
+            else
+            {
+                target[pair.Key] = pair.Value?.DeepClone();
+            }
+        }
+    }
+
+    internal void NotifyStatus(BambuPrinterStatus status, bool isFull)
     {
         LastStatus = status;
         var handlers = StatusUpdated;
         if (handlers is null) return;
-        foreach (Action<BambuPrinterStatus> handler in handlers.GetInvocationList())
+        foreach (Action<BambuPrinterStatus, bool> handler in handlers.GetInvocationList())
         {
-            try { handler(status); }
+            try { handler(status, isFull); }
             catch { }
         }
     }
 }
+
+internal sealed record PendingBambuProjectFile(string SequenceId, TaskCompletionSource<string> Response);
 
 public sealed class MqttNetBambuClientFactory(Func<X509Certificate?, X509Chain?, string, bool>? validateCertificate = null) : IBambuMqttClientFactory
 {
@@ -170,13 +267,18 @@ internal sealed class MqttNetBambuClient : IBambuMqttClient
         await _client.ConnectAsync(clientOptions, cancellationToken);
     }
 
-    public async Task SubscribeAsync(string topic, int qos, CancellationToken cancellationToken = default)
+    public async Task<bool> SubscribeAsync(string topic, int qos, CancellationToken cancellationToken = default)
     {
         var quality = ToQualityOfService(qos);
         var subscription = new MqttClientSubscribeOptionsBuilder()
             .WithTopicFilter(filter => filter.WithTopic(topic).WithQualityOfServiceLevel(quality))
             .Build();
-        await _client.SubscribeAsync(subscription, cancellationToken);
+        var result = await _client.SubscribeAsync(subscription, cancellationToken);
+        if (result.Items.Count != 1) return false;
+        var item = result.Items.Single();
+        return item.TopicFilter.Topic == topic &&
+            item.ResultCode is MqttClientSubscribeResultCode.GrantedQoS0 or MqttClientSubscribeResultCode.GrantedQoS1 &&
+            (int)item.ResultCode <= qos;
     }
 
     public async Task PublishAsync(string topic, string payload, int qos, CancellationToken cancellationToken = default)
@@ -271,6 +373,7 @@ public sealed class BambuPrinterAdapterService
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan StatusTimeout = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan ProjectFileResponseTimeout = TimeSpan.FromSeconds(3);
     private const string MockIp = "192.168.2.250";
     private readonly IBambuMqttClientFactory _mqttFactory;
     private readonly IBambuFtpsUploader _uploader;
@@ -309,7 +412,8 @@ public sealed class BambuPrinterAdapterService
         {
             await client.ConnectAsync(new BambuMqttConnectionOptions(ip, normalized.Port, serial, secret,
                 $"fila-agent-{Guid.NewGuid():N}", ConnectTimeout, TimeSpan.FromSeconds(60)), cancellationToken);
-            await client.SubscribeAsync(connection.ReportTopic, qos: 0, cancellationToken);
+            if (!await client.SubscribeAsync(connection.ReportTopic, qos: 0, cancellationToken))
+                throw new InvalidOperationException("A Bambu recusou a assinatura MQTT de telemetria.");
             return connection;
         }
         catch (Exception error)
@@ -343,7 +447,10 @@ public sealed class BambuPrinterAdapterService
         }
 
         var completion = new TaskCompletionSource<BambuPrinterStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Action<BambuPrinterStatus> onStatus = status => completion.TrySetResult(status);
+        Action<BambuPrinterStatus, bool> onStatus = (status, isFull) =>
+        {
+            if (isFull) completion.TrySetResult(status);
+        };
         connection.StatusUpdated += onStatus;
         try
         {
@@ -396,15 +503,41 @@ public sealed class BambuPrinterAdapterService
         await _uploader.UploadAsync(connection.Printer.Ip, connection.Printer.Serial, connection.Printer.FtpsPort, connection.AccessCode,
             printFile.LocalPath, remotePath, cancellationToken);
 
-        var payload = BuildProjectFilePayload(job, remotePath, remoteName);
-        await PublishJsonAsync(connection, payload, qos: 1, cancellationToken);
-        return new BambuPrintResult(true, true, true, remotePath, "project_file");
+        var sequenceId = SequenceId();
+        var payload = BuildProjectFilePayload(job, remotePath, remoteName, sequenceId);
+        var pending = new PendingBambuProjectFile(sequenceId,
+            new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously));
+        connection.PendingProjectFile = pending;
+        string? response = null;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await PublishJsonAsync(connection, payload, qos: 1, cancellationToken);
+            response = await pending.Response.Task.WaitAsync(ProjectFileResponseTimeout, cancellationToken);
+        }
+        catch (TimeoutException)
+        {
+            // Absence of an ACK, or an ACK without sequence correlation, does not prove rejection.
+        }
+        catch (Exception)
+        {
+            // The printer may have received project_file before the MQTT response was lost,
+            // including shutdown cancellation. Persist uncertainty rather than permit a retry.
+            return new BambuPrintResult(true, false, true, remotePath, "project_file", StartConfirmation: "unconfirmed");
+        }
+        finally
+        {
+            if (ReferenceEquals(connection.PendingProjectFile, pending)) connection.PendingProjectFile = null;
+        }
+        if (response?.Equals("fail", StringComparison.OrdinalIgnoreCase) == true)
+            throw new InvalidOperationException("Bambu rejeitou o comando project_file; consulte a impressora.");
+        return new BambuPrintResult(true, false, true, remotePath, "project_file", StartConfirmation: "unconfirmed");
     }
 
     public static BambuPrinterStatus NormalizeStatus(JsonElement payload, BambuPrinterDescriptor printer, bool connected)
     {
         var print = GetObject(payload, "print");
-        var state = GetText(print, "gcode_state") ?? GetText(print, "print_status") ?? "unknown";
+        var state = GetStatusState(print) ?? "unknown";
         return new BambuPrinterStatus(
             connected,
             "bambu",
@@ -446,6 +579,10 @@ public sealed class BambuPrinterAdapterService
         RequireConnected(connection);
         var json = JsonSerializer.Serialize(payload, JsonOptions);
         try { await connection.Client!.PublishAsync(connection.RequestTopic, json, qos, cancellationToken); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
         catch (Exception error) { throw Redact(error, connection.AccessCode); }
     }
 
@@ -455,20 +592,71 @@ public sealed class BambuPrinterAdapterService
         try
         {
             using var document = JsonDocument.Parse(message.Payload);
-            var status = NormalizeStatus(document.RootElement, connection.Printer, connected: connection.Connected);
-            connection.NotifyStatus(status);
+            var print = GetObject(document.RootElement, "print");
+            if (print.ValueKind != JsonValueKind.Object) return;
+            var command = GetText(print, "command");
+            if (command?.Equals("project_file", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                var pending = connection.PendingProjectFile;
+                var sequenceId = GetText(print, "sequence_id");
+                var result = GetText(print, "result");
+                if (pending is not null && sequenceId is not null &&
+                    sequenceId.Equals(pending.SequenceId, StringComparison.Ordinal) &&
+                    result is not null)
+                    pending.Response.TrySetResult(result);
+                return;
+            }
+            if (command is not null && !command.Equals("push_status", StringComparison.OrdinalIgnoreCase)) return;
+            int? messageType = null;
+            if (print.ValueKind == JsonValueKind.Object && print.TryGetProperty("msg", out var messageTypeElement))
+            {
+                if (messageTypeElement.ValueKind != JsonValueKind.Number || !messageTypeElement.TryGetInt32(out var parsedMessageType))
+                {
+                    connection.InvalidateStatusSnapshot();
+                    return;
+                }
+                messageType = parsedMessageType;
+            }
+            if (messageType is not null and not 0 and not 1)
+            {
+                connection.InvalidateStatusSnapshot();
+                return;
+            }
+            if (messageType != 1 && !HasStatusState(print))
+            {
+                connection.InvalidateStatusSnapshot();
+                return;
+            }
+            if (!connection.TryUpdateStatusSnapshot(document.RootElement, messageType, out var snapshot)) return;
+            if (!HasStatusState(GetObject(snapshot, "print")))
+            {
+                connection.InvalidateStatusSnapshot();
+                return;
+            }
+            var status = NormalizeStatus(snapshot, connection.Printer, connected: connection.Connected);
+            connection.NotifyStatus(status, messageType != 1);
         }
-        catch (JsonException) { }
+        catch (JsonException) { connection.InvalidateStatusSnapshot(); }
     }
 
-    private static JsonElement BuildProjectFilePayload(BambuPrintJob job, string remotePath, string remoteName)
+    private static bool HasStatusState(JsonElement print) => GetStatusState(print) is not null;
+
+    private static string? GetStatusState(JsonElement print) =>
+        GetNonEmptyString(print, "gcode_state") ?? GetNonEmptyString(print, "print_status");
+
+    private static string? GetNonEmptyString(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var property) &&
+        property.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(property.GetString())
+            ? property.GetString() : null;
+
+    private static JsonElement BuildProjectFilePayload(BambuPrintJob job, string remotePath, string remoteName, string sequenceId)
     {
         var profile = job.PrintProfile;
         var plate = GetTruthyNumber(profile, "plate", "plateIndex") ?? 1;
         var plateNumber = plate > 0 && Math.Truncate(plate) == plate ? (int)plate : 1;
         var options = new Dictionary<string, object?>
         {
-            ["sequence_id"] = SequenceId(),
+            ["sequence_id"] = sequenceId,
             ["command"] = "project_file",
             ["url"] = $"ftp://{remotePath}",
             ["file"] = remotePath,

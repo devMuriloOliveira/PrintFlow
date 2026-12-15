@@ -31,6 +31,7 @@ internal static class Program
     {
         string? embeddedPackagePath = null;
         Mutex? installMutex = null;
+        FileStream? installationLease = null;
         var testMode = args.Contains("--test-mode", StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -62,7 +63,7 @@ internal static class Program
             }
             ValidateTestModeOperation(testMode, args, installRoot, taskName, legacyTaskName, testDataDirectory);
             var apiUrl = ReadArgument(args, "--api-url") ?? "https://printflow-api-4y5l.onrender.com";
-            if (!testMode && args.Contains("--install-package", StringComparer.OrdinalIgnoreCase))
+            if (!testMode && (args.Contains("--install-package", StringComparer.OrdinalIgnoreCase) || args.Contains("--recover-legacy-update", StringComparer.OrdinalIgnoreCase)))
                 _ = AgentConfiguration.FromEnvironment(new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["FILA_AGENT_ENVIRONMENT"] = "PRODUCTION",
@@ -72,8 +73,26 @@ internal static class Program
             if (elevatedExitCode.HasValue) return elevatedExitCode.Value;
             if (args.Contains("--install-package", StringComparer.OrdinalIgnoreCase))
             {
+                installationLease = AgentLegacyAssistedTransition.AcquireInstallationLease(installRoot);
                 installMutex = new Mutex(initiallyOwned: true, name: @"Local\FilaAgentInstall", createdNew: out var installMutexCreated);
                 if (!installMutexCreated) return 0;
+            }
+            if (args.Contains("--recover-legacy-update", StringComparer.OrdinalIgnoreCase))
+            {
+                installationLease = AgentLegacyAssistedTransition.AcquireInstallationLease(installRoot);
+                var recoveryData = testDataDirectory ?? AgentLocalPaths.ResolveDataDirectory();
+                var forward = AgentLegacyAssistedTransition.Recover(installRoot, recoveryData);
+                ResumeLegacyInstallation(installRoot, apiUrl, taskName, localPort, testMode, testDataDirectory, requirePaired: forward);
+                if (forward)
+                {
+                    if (!testMode)
+                    {
+                        RegisterUninstaller(installRoot, GetVersion(Path.Combine(installRoot, "package.json")));
+                        VerifyUninstallerRegistration(installRoot);
+                    }
+                    AgentLegacyAssistedTransition.CompleteRecoveredActivation(installRoot, recoveryData);
+                }
+                return 0;
             }
             if (args.Contains("--check-updates", StringComparer.OrdinalIgnoreCase))
             {
@@ -102,7 +121,7 @@ internal static class Program
             var zip = ReadArgument(args, "--install-package");
             if (!string.IsNullOrWhiteSpace(zip) && !Path.IsPathRooted(zip)) zip = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, zip));
             if (string.IsNullOrWhiteSpace(zip)) return ShowUsage();
-            return Install(zip, apiUrl, installRoot, taskName, legacyTaskName, localPort, testMode, testDataDirectory, args.Contains("--test-fail-after-copy", StringComparer.OrdinalIgnoreCase), args.Contains("--consent-accepted", StringComparer.OrdinalIgnoreCase));
+            return Install(zip, apiUrl, installRoot, taskName, legacyTaskName, localPort, testMode, testDataDirectory, args.Contains("--test-fail-after-copy", StringComparer.OrdinalIgnoreCase), args.Contains("--consent-accepted", StringComparer.OrdinalIgnoreCase), args.Contains("--test-fail-after-validation", StringComparer.OrdinalIgnoreCase), args.Contains("--assisted-legacy-update", StringComparer.OrdinalIgnoreCase));
         }
         catch (Exception error)
         {
@@ -145,6 +164,7 @@ internal static class Program
         finally
         {
             installMutex?.Dispose();
+            installationLease?.Dispose();
             if (!string.IsNullOrWhiteSpace(embeddedPackagePath))
             {
                 try { File.Delete(embeddedPackagePath); } catch { }
@@ -222,7 +242,7 @@ internal static class Program
     {
         extractedPackagePath = null;
         if (args.Any(argument => string.Equals(argument, "--install-package", StringComparison.OrdinalIgnoreCase)) ||
-            args.Any(argument => new[] { "--check-updates", "--uninstall", "--finalize-uninstall", "--help" }
+            args.Any(argument => new[] { "--check-updates", "--uninstall", "--finalize-uninstall", "--recover-legacy-update", "--help" }
                 .Contains(argument, StringComparer.OrdinalIgnoreCase))) return args;
 
         using var embeddedPackage = Assembly.GetExecutingAssembly().GetManifestResourceStream("FilaAgentSetup.AgentPackage.zip");
@@ -233,7 +253,7 @@ internal static class Program
         return [.. args, "--install-package", extractedPackagePath];
     }
 
-    private static int Install(string zipPath, string apiUrl, string root, string taskName, string? legacyTaskName, string localPort, bool testMode, string? testDataDirectory, bool failAfterCopy, bool consentAccepted)
+    private static int Install(string zipPath, string apiUrl, string root, string taskName, string? legacyTaskName, string localPort, bool testMode, string? testDataDirectory, bool failAfterCopy, bool consentAccepted, bool failAfterValidation = false, bool assistedLegacy = false)
     {
         if (!File.Exists(zipPath)) throw new FileNotFoundException("Pacote do Agent nao encontrado.", zipPath);
         var temp = Path.Combine(Path.GetTempPath(), $"FilaAgentSetup-{Guid.NewGuid():N}");
@@ -244,6 +264,14 @@ internal static class Program
         var taskStopped = false;
         var legacyTaskStopped = false;
         var hadExistingInstall = Directory.Exists(root);
+        FileStream? maintenanceLease = null;
+        AgentUpdateStartupLease? startupLease = null;
+        AgentLegacyAssistedTransition? legacyTransition = null;
+        var dataDirectory = testMode ? testDataDirectory ?? Path.Combine(root, "test-data") : AgentLocalPaths.ResolveDataDirectory();
+        var databaseBackup = Path.Combine(Path.GetTempPath(), $"FilaAgentDatabaseRollback-{Guid.NewGuid():N}.sqlite");
+        var databaseSnapshot = new AgentUpdateDatabaseSnapshot(AgentLocalPaths.FromDataDirectory(dataDirectory).Database, databaseBackup);
+        var pendingPath = Path.Combine(root, AgentUpdateValidation.PendingFileName);
+        var databaseRestored = false;
         try
         {
             Directory.CreateDirectory(temp);
@@ -263,7 +291,19 @@ internal static class Program
                 TrustDeveloperCertificateIfPresent();
             ValidateOrcaRuntime(temp, testMode);
 
-            if (hadExistingInstall) EnsureNoActivePrintJobs(root, localPort);
+            if (assistedLegacy)
+            {
+                if (!hadExistingInstall || HasAgentProcesses(root))
+                    throw new InvalidOperationException("Feche o Agent 0.1.37 antes da atualizacao assistida e confirme que as impressoras estao paradas.");
+                if (GetInstalledVersion(root) != "0.1.37")
+                    throw new InvalidOperationException("A atualizacao assistida se aplica somente a instalacoes 0.1.37.");
+            }
+            else
+            {
+                AgentLegacyAssistedTransition.RequireNoInterruptedTransition(root, dataDirectory);
+                maintenanceLease = AcquireMaintenanceLease(root, localPort, testMode ? testDataDirectory ?? Path.Combine(root, "test-data") : null, hadExistingInstall);
+                if (hadExistingInstall) EnsureNoActivePrintJobs(root, localPort);
+            }
             StopTask(taskName);
             taskStopped = true;
             if (!string.IsNullOrWhiteSpace(legacyTaskName) && !taskName.Equals(legacyTaskName, StringComparison.OrdinalIgnoreCase))
@@ -275,8 +315,24 @@ internal static class Program
             {
                 StopAgentProcesses(root, localPort);
                 StopLegacyUpdateCheckers(root);
-                Directory.Move(root, backup);
+            }
+            startupLease = new AgentUpdateStartupLease();
+            if (HasAgentProcesses(root)) throw new InvalidOperationException("O Agent reiniciou antes da validacao; a instalacao foi interrompida.");
+            if (assistedLegacy)
+            {
+                legacyTransition = AgentLegacyAssistedTransition.Prepare(root, dataDirectory);
                 movedExistingInstall = true;
+            }
+            else
+            {
+                databaseSnapshot.Capture();
+                if (hadExistingInstall)
+                {
+                    Directory.Move(root, backup);
+                    movedExistingInstall = true;
+                }
+                Directory.CreateDirectory(root);
+                File.WriteAllText(pendingPath, JsonSerializer.Serialize(new { databaseBackup, binaryBackup = backup }));
             }
             copiedNewInstall = true;
             CopyDirectory(temp, root);
@@ -284,6 +340,10 @@ internal static class Program
             if (testMode && failAfterCopy) throw new InvalidOperationException("Falha de rollback simulada em modo de teste.");
 
             var installedHost = Path.Combine(root, "host", "FilaAgent.exe");
+            var installedVersion = GetVersion(Path.Combine(root, "package.json"));
+            ValidateUpdateCandidate(installedHost, dataDirectory, installedVersion);
+            legacyTransition?.CandidateValidated();
+            if (testMode && failAfterValidation) throw new InvalidOperationException("Falha de rollback simulada depois da validacao do banco.");
             if (!testMode)
             {
                 RegisterProtocol(installedHost);
@@ -296,9 +356,18 @@ internal static class Program
                     throw new IOException("O instalador nao foi preservado corretamente na pasta do Agent; a desinstalacao nao foi registrada.");
             }
             CreateTask(installedHost, apiUrl, taskName, localPort, root, testMode, testDataDirectory);
+            // From this point the runtime may publish metrics or execute a command. An old
+            // snapshot must never overwrite those effects, even if the health check fails.
+            if (legacyTransition is not null) legacyTransition.AuthorizeActivation();
+            else
+            {
+                databaseSnapshot.BeginActivation();
+                File.Delete(pendingPath);
+            }
+            startupLease.Dispose();
+            startupLease = null;
             StartTask(taskName);
-            var installedVersion = GetVersion(Path.Combine(root, "package.json"));
-            if (!WaitForHealth(installedVersion, localPort, requirePaired: movedExistingInstall, TimeSpan.FromSeconds(90)))
+            if (!WaitForHealth(installedVersion, localPort, requirePaired: movedExistingInstall, TimeSpan.FromSeconds(90), root, dataDirectory))
                 throw new InvalidOperationException("O Agent nao confirmou /healthz e, na atualizacao, pareamento e conexao com a nuvem no prazo.");
             if (testMode)
                 RegisterStartupEntry(installedHost, apiUrl, localPort, GetTestStartupValueName(taskName), testDataDirectory);
@@ -314,18 +383,44 @@ internal static class Program
             if (!testMode && consentAccepted) SaveTermsAcceptance(installedVersion);
             if (!testMode && !Environment.GetCommandLineArgs().Contains("--quiet", StringComparer.OrdinalIgnoreCase))
                 MessageBox.Show($"Instalação concluída com sucesso!\r\n\r\nFila Agent {installedVersion} foi instalado e respondeu à verificação local.\r\n\r\nEle iniciará quando você entrar no Windows. Para desativar essa opção, abra o Gerenciador de Tarefas > Aplicativos de inicialização e desative Fila Agent.\r\n\r\nDesinstalador registrado em Aplicativos instalados.", "Fila Agent instalado", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            legacyTransition?.Complete();
             installationCompleted = true;
             return 0;
         }
         catch (Exception installError)
         {
+            if (assistedLegacy)
+            {
+                if (legacyTransition?.ActivationAuthorized == true)
+                    throw new InvalidOperationException("A ativacao foi autorizada. Instalacao e dados atuais preservados; snapshot legado nao sera restaurado.", installError);
+                legacyTransition?.Dispose();
+                legacyTransition = null;
+                var operation = root + ".legacy-update";
+                if (taskStopped && File.Exists(Path.Combine(operation, "backup", "before.sqlite")))
+                {
+                    try
+                    {
+                        AgentLegacyAssistedTransition.Recover(root, dataDirectory);
+                        startupLease?.Dispose();
+                        startupLease = null;
+                        ResumeLegacyInstallation(root, apiUrl, taskName, localPort, testMode, testDataDirectory);
+                    }
+                    catch (Exception recoveryError)
+                    {
+                        throw new AggregateException("Atualizacao assistida interrompida. Preserve " + operation + " e execute --recover-legacy-update com o Setup externo.", installError, recoveryError);
+                    }
+                }
+                throw;
+            }
+            if (databaseSnapshot.ActivationStarted)
+                throw new InvalidOperationException($"A nova instalacao foi ativada mas nao concluiu a verificacao. Os dados atuais e a instalacao foram preservados; nenhum snapshot antigo foi restaurado. Backup do banco: {databaseBackup}. Backup dos executaveis: {backup}. Causa: {installError.Message}", installError);
             Exception? rollbackError = null;
             if (taskStopped)
             {
                 try { StopTask(taskName); }
                 catch (Exception error) { rollbackError = error; }
             }
-            if (!testMode)
+            if (!testMode && taskStopped)
             {
                 try
                 {
@@ -333,11 +428,18 @@ internal static class Program
                 }
                 catch (Exception error) { rollbackError = rollbackError is null ? error : new AggregateException(rollbackError, error); }
             }
-            try { RemoveStartupEntry(testMode ? GetTestStartupValueName(taskName) : StartupValueName); }
+            try { if (taskStopped) RemoveStartupEntry(testMode ? GetTestStartupValueName(taskName) : StartupValueName); }
             catch (Exception error) { rollbackError = rollbackError is null ? error : new AggregateException(rollbackError, error); }
             if (rollbackError is null && copiedNewInstall && Directory.Exists(root))
             {
-                try { StopAgentProcesses(root, localPort); }
+                try
+                {
+                    if (startupLease is null || !File.Exists(pendingPath))
+                        throw new InvalidOperationException("Barreira de pre-ativacao ausente; a reversao automatica foi interrompida.");
+                    StopAgentProcesses(root, localPort, requireIdle: false);
+                    databaseSnapshot.Restore();
+                    databaseRestored = true;
+                }
                 catch (Exception error) { rollbackError = error; }
             }
             if (rollbackError is null && copiedNewInstall && Directory.Exists(root))
@@ -354,6 +456,8 @@ internal static class Program
             {
                 try
                 {
+                    startupLease?.Dispose();
+                    startupLease = null;
                     var rollbackTaskName = legacyTaskStopped && !string.IsNullOrWhiteSpace(legacyTaskName) ? legacyTaskName : taskName;
                     if (!testMode)
                     {
@@ -386,9 +490,53 @@ internal static class Program
         }
         finally
         {
+            startupLease?.Dispose();
+            legacyTransition?.Dispose();
+            maintenanceLease?.Dispose();
             if (Directory.Exists(temp)) Directory.Delete(temp, true);
             if (installationCompleted && Directory.Exists(backup)) Directory.Delete(backup, true);
+            if ((installationCompleted || databaseRestored) && File.Exists(databaseBackup)) File.Delete(databaseBackup);
         }
+    }
+
+    private static void ValidateUpdateCandidate(string host, string dataDirectory, string expectedVersion)
+    {
+        var nonce = Guid.NewGuid().ToString("N");
+        var start = new ProcessStartInfo(host)
+        {
+            UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+            WorkingDirectory = Path.GetDirectoryName(host)!
+        };
+        foreach (var argument in new[] { "--validate-update", "--data-dir", dataDirectory, "--validation-nonce", nonce })
+            start.ArgumentList.Add(argument);
+        using var candidate = Process.Start(start) ?? throw new IOException("Nao foi possivel iniciar a validacao do candidato.");
+        var output = candidate.StandardOutput.ReadToEndAsync();
+        var error = candidate.StandardError.ReadToEndAsync();
+        if (!candidate.WaitForExit(60_000))
+        {
+            candidate.Kill(entireProcessTree: true);
+            if (!candidate.WaitForExit(15_000)) throw new IOException("O validador continuou ativo; a reversao exige verificacao assistida.");
+            throw new InvalidOperationException("A validacao do banco excedeu o prazo.");
+        }
+        if (candidate.ExitCode != 0) throw new InvalidOperationException($"Validacao do candidato falhou: {error.GetAwaiter().GetResult()}");
+        using var result = JsonDocument.Parse(output.GetAwaiter().GetResult());
+        var value = result.RootElement;
+        if (value.GetProperty("protocol").GetInt32() != 1 || value.GetProperty("nonce").GetString() != nonce ||
+            value.GetProperty("version").GetString() != expectedVersion || value.GetProperty("processId").GetInt32() != candidate.Id ||
+            value.GetProperty("schemaVersion").GetInt32() != AgentLocalOperationsStore.CurrentSchemaVersion)
+            throw new InvalidDataException("A resposta de validacao nao pertence ao candidato esperado.");
+    }
+
+    private static void ResumeLegacyInstallation(string root, string apiUrl, string taskName, string localPort, bool testMode, string? testDataDirectory, bool requirePaired = false)
+    {
+        var host = ResolveInstalledHost(root);
+        CreateTask(host, apiUrl, taskName, localPort, root, testMode, testDataDirectory);
+        StartTask(taskName);
+        if (!WaitForHealth(GetVersion(Path.Combine(root, "package.json")), localPort, requirePaired, TimeSpan.FromSeconds(45), root, testDataDirectory ?? AgentLocalPaths.ResolveDataDirectory()))
+            throw new InvalidOperationException("Arquivos e banco legados recuperados, mas o Agent nao confirmou /healthz; preserve os backups e verifique a inicializacao.");
+        RegisterStartupEntry(host, apiUrl, localPort, testMode ? GetTestStartupValueName(taskName) : StartupValueName, testDataDirectory);
+        if (!testMode) DeleteTask(taskName);
     }
 
     private static void ValidateInstallerPackageBinding(FileStream suppliedPackage, bool testMode)
@@ -691,7 +839,8 @@ internal static class Program
         var uninstalling = args.Contains("--uninstall", StringComparer.OrdinalIgnoreCase);
         var checkingUpdates = args.Contains("--check-updates", StringComparer.OrdinalIgnoreCase);
         var finalizing = args.Contains("--finalize-uninstall", StringComparer.OrdinalIgnoreCase);
-        if (!installing && !uninstalling && !checkingUpdates && !finalizing) return;
+        var recovering = args.Contains("--recover-legacy-update", StringComparer.OrdinalIgnoreCase);
+        if (!installing && !uninstalling && !checkingUpdates && !finalizing && !recovering) return;
 
         var localAppData = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
         bool IsDirectTestDirectory(string path, string prefix)
@@ -713,7 +862,7 @@ internal static class Program
         if (args.Contains("--remove-user-data", StringComparer.OrdinalIgnoreCase))
             throw new InvalidOperationException("Test mode cannot remove user data.");
 
-        if (installing || checkingUpdates)
+        if (installing || checkingUpdates || recovering)
         {
             if (!args.Contains("--test-data-dir", StringComparer.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(testDataDirectory) ||
                 !IsDirectTestDirectory(testDataDirectory, "FilaAgent-E2E-data-"))
@@ -730,6 +879,7 @@ internal static class Program
     {
         var needsTaskSchedulerAccess = args.Any(argument =>
             string.Equals(argument, "--install-package", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(argument, "--recover-legacy-update", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(argument, "--uninstall", StringComparison.OrdinalIgnoreCase));
         if (!needsTaskSchedulerAccess || testMode || new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) return null;
 
@@ -971,7 +1121,7 @@ internal static class Program
         if (failure is not null) throw new InvalidOperationException("Falha ao preparar o OrcaSlicer portátil oficial. Verifique o download, a validação, a extração e o teste local de fatiamento.", failure);
     }
 
-    private static bool WaitForHealth(string expectedVersion, string port, bool requirePaired, TimeSpan timeout)
+    private static bool WaitForHealth(string expectedVersion, string port, bool requirePaired, TimeSpan timeout, string? installation = null, string? dataDirectory = null)
     {
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
         var deadline = DateTime.UtcNow + timeout;
@@ -979,13 +1129,53 @@ internal static class Program
         {
             try
             {
+                var before = installation is null ? null : AgentLegacyAssistedTransition.FindInstalledListener(installation, port);
+                if (installation is not null && before is null) { Thread.Sleep(500); continue; }
                 var health = http.GetFromJsonAsync<SetupHealth>($"http://127.0.0.1:{port}/healthz").GetAwaiter().GetResult();
-                if (health is { Ok: true } && health.Version == expectedVersion && (!requirePaired || (health.Paired && health.CloudConnected))) return true;
+                if (health is { Ok: true } && health.Version == expectedVersion && (!requirePaired || (health.Paired && health.CloudConnected)))
+                {
+                    if (installation is null) return true;
+                    if (AgentLegacyAssistedTransition.FindInstalledListener(installation, port) != before) continue;
+                    if (expectedVersion == "0.1.37") return true; // Legacy did not publish PID/scope; bind its actual TCP owner above.
+                    var gate = AgentMaintenanceGate.CreateForInstallation(installation, dataDirectory!);
+                    if (gate.MatchesRuntime(health.MaintenanceProtocol, health.MaintenanceScope, health.ProcessId, [before!.Value.ProcessId])) return true;
+                }
             }
             catch { }
             Thread.Sleep(500);
         }
         return false;
+    }
+
+    private static FileStream AcquireMaintenanceLease(string installRoot, string port, string? testDataDirectory, bool requireExistingRuntime)
+    {
+        // Resolve from installer configuration, never from a path supplied by the HTTP responder.
+        var gate = AgentMaintenanceGate.CreateForInstallation(installRoot, testDataDirectory ?? AgentLocalPaths.ResolveDataDirectory());
+        var lease = gate.TryAcquire() ?? throw new InvalidOperationException("O Agent esta executando um comando ou outra manutencao; tente novamente depois.");
+        try
+        {
+            var hosts = FindAgentHostProcesses(installRoot).Concat(FindAgentNodeProcesses(installRoot)).ToList();
+            try
+            {
+                if (requireExistingRuntime && !hosts.Any(process => !process.HasExited))
+                    throw new InvalidOperationException("Inicie o Agent existente para confirmar a atividade local antes de atualizar.");
+                if (hosts.Any(process => !process.HasExited))
+                {
+                    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+                    var health = http.GetFromJsonAsync<SetupHealth>($"http://127.0.0.1:{port}/healthz").GetAwaiter().GetResult();
+                    if (health is null || !health.Ok || !gate.MatchesRuntime(health.MaintenanceProtocol,
+                        health.MaintenanceScope, health.ProcessId, hosts.Where(process => !process.HasExited).Select(process => process.Id)))
+                        throw new InvalidOperationException("O Agent existente nao confirmou o protocolo e o diretorio de manutencao; esta instalacao exige reconciliacao e atualizacao assistida.");
+                }
+            }
+            finally { foreach (var process in hosts) process.Dispose(); }
+            return lease;
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
     }
 
     private static void EnsureNoActivePrintJobs(string installRoot, string port)
@@ -996,7 +1186,7 @@ internal static class Program
         try { health = http.GetFromJsonAsync<SetupHealth>($"http://127.0.0.1:{port}/healthz").GetAwaiter().GetResult(); }
         catch (Exception error) { throw new InvalidOperationException("Nao foi possivel confirmar o estado da impressao antes de atualizar o Agent.", error); }
         if (health is null || !health.Ok) throw new InvalidOperationException("O Agent existente nao confirmou o estado local antes da atualizacao.");
-        if (health.ActivePrintJobs > 0) throw new InvalidOperationException("Finalize ou pause as impressoes ativas antes de atualizar o Agent.");
+        if (health.UpdateBlocked || health.ActivePrintJobs > 0) throw new InvalidOperationException("Aguarde a conclusao dos comandos e a reconciliacao das impressoes antes de atualizar o Agent.");
     }
 
     private static void StopAgentProcesses(string installRoot, string port, bool requireIdle = true)
@@ -1094,5 +1284,6 @@ internal static class Program
         return matches;
     }
 
-    private sealed record SetupHealth(bool Ok, string? Version, bool Paired, bool CloudConnected, int ActivePrintJobs);
+    private sealed record SetupHealth(bool Ok, string? Version, bool Paired, bool CloudConnected, int ActivePrintJobs, bool UpdateBlocked = false,
+        int MaintenanceProtocol = 0, string? MaintenanceScope = null, int ProcessId = 0);
 }

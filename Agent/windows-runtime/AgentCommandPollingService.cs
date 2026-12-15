@@ -13,11 +13,14 @@ public sealed class AgentCommandPollingService(
     private readonly int _maxPendingOperations = Math.Max(100, maxPendingOperations ?? ReadMaxPendingOperations());
     private readonly ProductionMetricOutboxService _metricsOutbox = new(cloudClient, operationsStore);
     private readonly AgentEventOutboxService _eventsOutbox = new(cloudClient, operationsStore);
+    private readonly AgentMaintenanceGate _maintenance = new(Path.GetDirectoryName(operationsStore.DatabasePath)!);
 
     public async Task<AgentCommandDispatchResult> PollOnceAsync(AgentCredentials credentials,
         CancellationToken cancellationToken = default)
     {
         if (cancellationToken.IsCancellationRequested) return new AgentCommandDispatchResult(false, "cancelled");
+        using var admission = _maintenance.TryAcquire();
+        if (admission is null) return new AgentCommandDispatchResult(false, "maintenance-blocked");
 
         try
         {

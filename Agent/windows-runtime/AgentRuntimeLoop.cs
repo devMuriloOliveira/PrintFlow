@@ -177,6 +177,12 @@ public sealed class AgentRuntimeLoop(
             try
             {
                 var result = await commandPolling.PollOnceAsync(credentials, cancellationToken);
+                if (result.Handled && result.Status == "completed")
+                {
+                    // Drain a backlog promptly, but avoid a tight loop if a server repeats a command.
+                    await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
+                    continue;
+                }
                 delay = mode switch
                 {
                     "websocket" => _webSocketCommandPollInterval,

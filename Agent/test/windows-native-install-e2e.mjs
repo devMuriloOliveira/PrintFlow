@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
-import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
+import { assertRollbackDatabaseFixture, checkpointRollbackDatabase, createRollbackDatabaseFixture, readRollbackMigrationCount } from './windows-update-rollback-fixture.mjs'
+import { assertLegacyRollbackFixture, seedLegacyRollbackFixture } from './windows-legacy-rollback-fixture.mjs'
 
 const [setupArgument, zipArgument, previousSetupArgument, previousZipArgument, previousVersionArgument,
   signedUpdateReleaseDirectoryArgument] = process.argv.slice(2)
@@ -301,16 +303,21 @@ const cleanup = async () => {
     const removed = spawnSync('schtasks.exe', ['/Delete', '/TN', name, '/F'], { encoding: 'utf8', windowsHide: true, timeout: 15_000 })
     void removed
   }
-  const listeners = spawnSync('netstat.exe', ['-ano', '-p', 'tcp'], { encoding: 'utf8', windowsHide: true, timeout: 15_000 })
-  for (const line of String(listeners.stdout || '').split(/\r?\n/)) {
-    const columns = line.trim().split(/\s+/)
-    if (!columns[1]?.endsWith(`:${agentPort}`) || columns[3]?.toUpperCase() !== 'LISTENING') continue
-    const pid = Number(columns.at(-1))
-    if (Number.isInteger(pid) && pid > 0) spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { encoding: 'utf8', windowsHide: true, timeout: 15_000 })
-  }
+  // Only stop the isolated tasks above and children captured by this harness.
+  // A port may already belong to an unrelated process after the host exits.
+  // If a scoped task cannot stop its host, let locked-file removal fail visibly
+  // instead of terminating a process inferred from a reused port.
   await delay(300)
   await rm(installRoot, { recursive: true, force: true })
   await rm(testDataRoot, { recursive: true, force: true })
+  const isolatedLegacyOperation = `${path.basename(installRoot)}.legacy-update`
+  for (const name of await readdir(localAppData)) {
+    if (name !== isolatedLegacyOperation && !name.startsWith(`${isolatedLegacyOperation}.history-`) &&
+      name !== `${path.basename(installRoot)}.setup.lock`) continue
+    const target = path.resolve(localAppData, name)
+    assert.equal(path.dirname(target), localAppData, 'legacy E2E cleanup must remain under LocalAppData')
+    await rm(target, { recursive: true, force: true })
+  }
 }
 
 try {
@@ -408,7 +415,53 @@ try {
 
   let installedVersion = initialVersion
   let signedUpdateResult = null
+  let legacyBaselineRollback = null
+  if (previousSetup && initialVersion === '0.1.37') {
+    // Keep the real released host and its schema 8 database in place until a
+    // candidate migration has failed and that SAME old host reopens the result.
+    // A rejection by the legacy maintenance guard must fail this test: it is
+    // evidence that the integration is still blocked, not a successful rollback.
+    task('/End')
+    await waitUntilUnavailable()
+    assertNoAgentHostRunning()
+    const legacyOperationsPath = path.join(testDataRoot, 'agent-operations.sqlite')
+    const expectedLegacyDatabase = seedLegacyRollbackFixture(legacyOperationsPath)
+    const supportSentinel = path.join(installRoot, 'host', 'legacy-support-sentinel.txt')
+    await writeFile(supportSentinel, 'complete baseline support files must survive rollback\n', 'utf8')
+    assertNoAgentHostRunning()
+    setupForInstall = setup
+    zipForInstall = zip
+    const legacyValidationFailure = await install(['--assisted-legacy-update', '--test-fail-after-validation'])
+    assert.equal(legacyValidationFailure.code, 1, 'legacy candidate validation failure must abort installation')
+    assert.match(legacyValidationFailure.installerLog || '', /Falha de rollback simulada depois da validacao do banco/,
+      'legacy rollback did not reach candidate migration; the real 0.1.37 transition remains blocked')
+    // Assisted recovery intentionally reuses the requested task name while
+    // changing its executable back to the restored baseline host.
+    task('/Query', true, taskName)
+    assert.notEqual(task('/Query', false, legacyTaskName).status, 0,
+      'assisted recovery must not leave a second legacy startup task')
+    activeTaskName = taskName
+    const restoredLegacyHealth = await waitForHealth(health => health.paired && health.cloudConnected && health.version === initialVersion)
+    assert.equal(restoredLegacyHealth.activePrintJobs, 0)
+    assertLegacyRollbackFixture(legacyOperationsPath, expectedLegacyDatabase)
+    assert.equal(JSON.parse(await readFile(path.join(installRoot, 'package.json'), 'utf8')).version, initialVersion,
+      'legacy rollback must restore the baseline package, not just report a healthy candidate')
+    assert.equal(await readFile(agentCredentialPath, 'utf8'), storedAgentCredentialsText,
+      'legacy rollback must preserve baseline pairing credentials')
+    assert.equal(await readFile(supportSentinel, 'utf8'), 'complete baseline support files must survive rollback\n',
+      'legacy rollback must restore the entire installation, including non-executable support files')
+    legacyBaselineRollback = {
+      version: initialVersion,
+      schema: 8,
+      candidateValidationFailed: true,
+      previousHostReopened: true,
+      outboxAndCommandsPreserved: true,
+      credentialsPreserved: true
+    }
+  }
   if (signedUpdateReleaseDirectory) {
+    assert.notEqual(installedVersion, '0.1.37',
+      'assisted legacy migration requires a separate signed-update baseline: automatic update from 0.1.37 remains blocked; run this assisted E2E without release-assinada-dir and validate signed updates separately from a maintenance-capable baseline')
     const signedUpdateHarness = fileURLToPath(new URL('./windows-signed-update-e2e.mjs', import.meta.url))
     const signedUpdate = await run(process.execPath, [
       signedUpdateHarness,
@@ -436,16 +489,32 @@ try {
   if (previousSetup) {
     setupForInstall = setup
     zipForInstall = zip
-    const failedTaskMigration = await install(['--test-fail-after-copy'])
+    const stillLegacy = installedVersion === '0.1.37'
+    const assistedArguments = stillLegacy ? ['--assisted-legacy-update'] : []
+    if (stillLegacy) {
+      task('/End')
+      await waitUntilUnavailable()
+      assertNoAgentHostRunning()
+    }
+    const failedTaskMigration = await install([...assistedArguments, '--test-fail-after-copy'])
     assert.equal(failedTaskMigration.code, 1, `injected task migration unexpectedly succeeded: ${failedTaskMigration.installerLog || failedTaskMigration.stderr}`)
-    assert.notEqual(task('/Query', false, taskName).status, 0, 'failed upgrade must not leave the new startup task behind')
-    task('/Query', true, legacyTaskName)
+    assert.match(failedTaskMigration.installerLog || '', /Falha de rollback simulada em modo de teste/,
+      'copy rollback must reach the candidate-copy injection')
+    if (stillLegacy) task('/Query', true, taskName)
+    else assert.notEqual(task('/Query', false, taskName).status, 0, 'failed upgrade must not leave the new startup task behind')
+    if (stillLegacy) assert.notEqual(task('/Query', false, legacyTaskName).status, 0)
+    else task('/Query', true, legacyTaskName)
     await waitForHealth(health => health.paired && health.cloudConnected && health.version === installedVersion)
-    const renamedUpgrade = await install()
+    if (stillLegacy) {
+      task('/End')
+      await waitUntilUnavailable()
+      assertNoAgentHostRunning()
+    }
+    const renamedUpgrade = await install(assistedArguments)
     assert.equal(renamedUpgrade.code, 0, `update from the previous C# package failed (${renamedUpgrade.code}): ${renamedUpgrade.installerLog || renamedUpgrade.stderr}\n${renamedUpgrade.observations || ''}`)
     activeTaskName = taskName
     legacyTaskMigrationPending = false
-    assert.notEqual(task('/Query', false, legacyTaskName).status, 0, 'successful upgrade must remove the previous startup task')
+    assert.notEqual(task('/Query', false, legacyTaskName).status, 0, 'successful migration must not retain the previous startup task')
     assert.ok(await exists(path.join(installRoot, 'host', 'FilaAgent.exe')), 'update must replace the old C# host filename')
     assert.ok(await exists(path.join(installRoot, 'FilaAgentSetup.exe')), 'update must replace the old C# setup filename')
     assert.equal(await exists(path.join(installRoot, 'host', 'PrintFlowAgentHost.exe')), false, 'successful update must remove the old host binary')
@@ -482,9 +551,18 @@ try {
   await writeFile(sentinel, 'prior isolated installation must survive a failed upgrade\n', 'utf8')
   task('/End')
   await waitUntilUnavailable()
-  await restoreLegacyExecutableNames()
+  const rollbackLegacyHost = await restoreLegacyExecutableNames()
+  legacyHostProcess = spawn(rollbackLegacyHost, [
+    '--api-url', `http://127.0.0.1:${apiPort}`,
+    '--local-port', String(agentPort),
+    '--data-dir', testDataRoot,
+    '--test-mode'
+  ], { windowsHide: true, stdio: 'ignore' })
+  await waitForHealth(health => health.paired && health.cloudConnected && health.version === currentVersion)
   const failedUpgrade = await install(['--test-fail-after-copy'])
   assert.equal(failedUpgrade.code, 1, `injected upgrade unexpectedly succeeded: ${failedUpgrade.installerLog || failedUpgrade.stderr}`)
+  assert.match(failedUpgrade.installerLog || '', /Falha de rollback simulada em modo de teste/,
+    'copy rollback must reach the injection rather than fail earlier because no host is running')
   assert.equal(await readFile(sentinel, 'utf8'), 'prior isolated installation must survive a failed upgrade\n')
   assert.ok(await exists(path.join(installRoot, 'host', 'PrintFlowAgentHost.exe')), 'rollback must restore the previously installed host filename')
   assert.ok(await exists(path.join(installRoot, 'PrintFlowAgentSetup.exe')), 'rollback must restore the previously installed setup filename')
@@ -492,6 +570,40 @@ try {
   task('/Query')
   const rolledBackHealth = await waitForHealth(health => health.paired && health.cloudConnected && health.version === currentVersion)
   assert.equal(rolledBackHealth.activePrintJobs, 0)
+
+  // Exercise failure after candidate validation has written through MigrateSchema.
+  // Preserve the preceding E2E's database separately; both files are test-only.
+  task('/End')
+  await waitUntilUnavailable()
+  const operationsPath = path.join(testDataRoot, 'agent-operations.sqlite')
+  const preservedOperationsPath = path.join(testDataRoot, 'agent-operations.e2e-preserved.sqlite')
+  checkpointRollbackDatabase(operationsPath)
+  await rename(operationsPath, preservedOperationsPath)
+  await createRollbackDatabaseFixture(operationsPath)
+  task('/Run')
+  await waitForHealth(health => health.paired && health.cloudConnected && health.version === currentVersion)
+  // The running host already migrated the fixture. Candidate validation still
+  // executes its migration UPDATE; no live schema downgrade is needed here.
+  const migrationsBeforeCandidate = readRollbackMigrationCount(operationsPath)
+  assert.ok(migrationsBeforeCandidate > 0, 'fixture host must initialize its temporary database before the upgrade')
+  const failedAfterValidation = await install(['--test-fail-after-validation'])
+  assert.equal(failedAfterValidation.code, 1, 'failure after candidate validation must abort installation')
+  assert.match(failedAfterValidation.installerLog || '', /Falha de rollback simulada depois da validacao do banco/,
+    'failure must reach the post-migration injection, rather than an earlier rejection')
+  assert.ok(await exists(path.join(installRoot, 'host', 'PrintFlowAgentHost.exe')), 'post-validation rollback must restore previous binaries')
+  assertStartupEntry('PrintFlowAgentHost.exe')
+  task('/Query')
+  await waitForHealth(health => health.paired && health.cloudConnected && health.version === currentVersion)
+  assertRollbackDatabaseFixture(operationsPath, migrationsBeforeCandidate + 1)
+  assert.equal(await readFile(agentCredentialPath, 'utf8'), storedAgentCredentialsText,
+    'post-validation rollback must preserve the paired credential file')
+  task('/End')
+  await waitUntilUnavailable()
+  checkpointRollbackDatabase(operationsPath)
+  await rm(operationsPath)
+  await rename(preservedOperationsPath, operationsPath)
+  task('/Run')
+  await waitForHealth(health => health.paired && health.cloudConnected && health.version === currentVersion)
 
   task('/End')
   await waitUntilUnavailable()
@@ -526,6 +638,7 @@ try {
     status: 'passed',
     version: currentVersion,
     signedUpdate: signedUpdateResult,
+    legacyBaselineRollback,
     installRoot,
     taskName,
     agentPort,
@@ -537,6 +650,8 @@ try {
     dpapiCredentialReloadedAfterRestart: true,
     heartbeatCount,
     rollbackMarkerRestored: true,
+    postValidationDatabaseRollback: true,
+    postValidationOutboxAndCommandPreserved: true,
     runningAgentSurvivesStartupTaskRemoval: true,
     startupRunEntryCreatedAndRemoved: true,
     taskRemoved: true,

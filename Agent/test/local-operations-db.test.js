@@ -15,6 +15,7 @@ import {
 import {
   createLocalOperationsDb
 } from '../src/storage/localOperationsDb.js'
+import { monitorPrintJobCompletion, runPersistedProductionJobMonitor } from '../src/printing/productionJobMonitor.js'
 
 const createStore = async () => {
   const directory =
@@ -185,6 +186,322 @@ test('persiste monitoramento de Production Job para retomar apos reinicio', asyn
   assert.equal(reopened.listPendingProductionJobMonitors().length, 0)
   reopened.close()
   await fs.rm(directory, { recursive: true, force: true })
+})
+
+test('transfere captura terminal para outbox e remove monitor atomicamente antes da reabertura', async () => {
+  const { directory, operations } = await createStore()
+  const databasePath = operations.databasePath
+  const payload = { commandId: '42', status: 'completed', idempotencyKey: 'agent-42-completion', actualPrintSeconds: 118 }
+  let reopened
+  try {
+    operations.queueProductionJobMonitor({ printJobId: 'job-42', commandId: '42', printer: { id: 'printer-42' } })
+    operations.queueProductionJobCompletion({ printJobId: 'job-42', commandId: '42', payload })
+    assert.equal(operations.listPendingProductionJobMonitors().length, 0)
+    operations.close()
+    reopened = createLocalOperationsDb({ databasePath })
+    assert.deepEqual(reopened.listPendingProductionJobMonitors(), [])
+    assert.deepEqual(reopened.listPendingProductionMetrics().map(item => item.payload), [payload])
+  } finally {
+    if (reopened) reopened.close()
+    else operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('handoff exige monitor do mesmo comando e preserva monitor mais recente', async () => {
+  const { directory, operations } = await createStore()
+  try {
+    const payload = { commandId: '42', status: 'completed', idempotencyKey: 'agent-42-completion' }
+    assert.throws(() => operations.queueProductionJobCompletion({ printJobId: 'job-42', commandId: '42', payload }), /monitor/i)
+    operations.queueProductionJobMonitor({ printJobId: 'job-42', commandId: '43', printer: { id: 'printer-42' } })
+    assert.throws(() => operations.queueProductionJobCompletion({ printJobId: 'job-42', commandId: '42', payload }), /comando/i)
+    assert.equal(operations.listPendingProductionMetrics().length, 0)
+    assert.equal(operations.listPendingProductionJobMonitors()[0].commandId, '43')
+  } finally {
+    operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('colisao de chave preserva primeiro snapshot e recusa payload ou job divergentes', async () => {
+  const { directory, operations } = await createStore()
+  try {
+    const payload = { commandId: '42', status: 'completed', idempotencyKey: 'agent-42-completion', actualPrintSeconds: 118 }
+    operations.queueProductionMetrics({ printJobId: 'job-42', payload })
+    assert.throws(() => operations.queueProductionMetrics({ printJobId: 'job-42', payload: { ...payload, actualPrintSeconds: 999 } }), /conflit/i)
+    assert.throws(() => operations.queueProductionMetrics({ printJobId: 'job-other', payload }), /conflit/i)
+    assert.deepEqual(operations.listPendingProductionMetrics().map(item => item.payload), [payload])
+  } finally {
+    operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('recupera pares historicos monitor e snapshot pendente ou dead-letter sem modificar captura', async () => {
+  const { directory, operations } = await createStore()
+  try {
+    for (const deadLetter of [false, true]) {
+      const commandId = deadLetter ? '43' : '42'
+      const printJobId = `job-${commandId}`
+      const payload = { status: 'completed', idempotencyKey: `agent-${commandId}-completion`, actualPrintSeconds: 118 }
+      operations.queueProductionJobMonitor({ printJobId, commandId, printer: { id: 'printer-42' } })
+      const metricId = operations.queueProductionMetrics({ printJobId, payload })
+      if (deadLetter) operations.deadLetterProductionMetric(metricId, 'rejeicao 409')
+      const result = operations.queueProductionJobCompletion({ printJobId, commandId })
+      assert.equal(result.queued, true)
+      assert.deepEqual(operations.listPendingProductionJobMonitors(), [])
+      const stored = deadLetter ? operations.listDeadLetterProductionMetrics()[0] : operations.listPendingProductionMetrics()[0]
+      assert.deepEqual(stored.payload, payload)
+      assert.equal(stored.attempts, deadLetter ? 1 : 0)
+    }
+  } finally {
+    operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('recuperacao rejeita captura de outro job ou comando e handoff preserva divergencia', async () => {
+  const { directory, operations } = await createStore()
+  try {
+    operations.queueProductionJobMonitor({ printJobId: 'job-42', commandId: '42', printer: { id: 'printer-42' } })
+    const payload = { commandId: '99', status: 'completed', idempotencyKey: 'agent-42-completion', actualPrintSeconds: 118 }
+    const metricId = operations.queueProductionMetrics({ printJobId: 'job-other', payload })
+    assert.throws(() => operations.queueProductionJobCompletion({ printJobId: 'job-42', commandId: '42' }), /conflit/i)
+    assert.equal(operations.listPendingProductionJobMonitors().length, 1)
+    assert.deepEqual(operations.listPendingProductionMetrics()[0].payload, payload)
+    operations.acknowledgeProductionMetric(metricId)
+    operations.queueProductionMetrics({ printJobId: 'job-42', payload })
+    assert.throws(() => operations.queueProductionJobCompletion({ printJobId: 'job-42', commandId: '42' }), /conflit/i)
+    assert.equal(operations.listPendingProductionJobMonitors().length, 1)
+    assert.deepEqual(operations.listPendingProductionMetrics()[0].payload, payload)
+  } finally {
+    operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('falha ao remover monitor reverte insercao da captura terminal na mesma transacao', async () => {
+  const { directory, operations } = await createStore()
+  try {
+    operations.queueProductionJobMonitor({ printJobId: 'job-42', commandId: '42', printer: { id: 'printer-42' } })
+    const fixture = new DatabaseSync(operations.databasePath)
+    fixture.exec("create trigger fail_monitor_delete before delete on production_job_monitors begin select raise(abort, 'fixture rollback handoff'); end")
+    fixture.close()
+    assert.throws(() => operations.queueProductionJobCompletion({
+      printJobId: 'job-42', commandId: '42',
+      payload: { commandId: '42', status: 'completed', idempotencyKey: 'agent-42-completion' }
+    }), /fixture rollback handoff/)
+    assert.deepEqual(operations.listPendingProductionMetrics(), [])
+    assert.equal(operations.listPendingProductionJobMonitors().length, 1)
+  } finally {
+    operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('runner usado pelo runtime persiste antes do HTTP e reenvia snapshot identico apos resposta perdida e reabertura', async () => {
+  const { directory, operations } = await createStore()
+  const databasePath = operations.databasePath
+  const monitor = { printJobId: 'job-42', commandId: '42', printer: { id: 'printer-42' }, startedAt: '2026-12-10T12:00:00.000Z' }
+  let reopened
+  try {
+    operations.queueProductionJobMonitor(monitor)
+    let statusChecks = 0
+    let unpins = 0
+    const result = await runPersistedProductionJobMonitor({
+      monitor,
+      context: { apiUrl: 'https://api.example.test', credentials: { agentId: 'agent-test', agentSecret: 'test-secret' } },
+      operations,
+      monitorCompletion: options => monitorPrintJobCompletion({ ...options, getStatus: async () => {
+        statusChecks += 1
+        return { state: 'completed', actualPrintSeconds: 118, actualFilamentGrams: 4.25 }
+      } }),
+      unpin: async () => {
+        unpins += 1
+        assert.equal(operations.listPendingProductionJobMonitors().length, 0)
+        assert.equal(operations.listPendingProductionMetrics().length, 1)
+      }
+    })
+    assert.deepEqual(result, { queued: true })
+    assert.equal(statusChecks, 1)
+    assert.equal(unpins, 1)
+    const payloads = []
+    const initialTime = Date.now()
+    const failed = await flushPendingProductionMetrics({
+      operations, now: () => initialTime, random: () => 0.5,
+      report: async (_id, payload) => {
+        assert.deepEqual(operations.listPendingProductionJobMonitors(), [])
+        payloads.push(JSON.parse(JSON.stringify(payload)))
+        await Promise.resolve()
+        throw new Error('resposta perdida depois da gravacao remota simulada')
+      }
+    })
+    assert.equal(failed, 0)
+    operations.close()
+    reopened = createLocalOperationsDb({ databasePath })
+    assert.deepEqual(reopened.listPendingProductionJobMonitors(), [])
+    assert.equal(await flushPendingProductionMetrics({
+      operations: reopened, now: () => initialTime + 10_000,
+      report: async (_id, payload) => { payloads.push(JSON.parse(JSON.stringify(payload))); return { idempotent: true } }
+    }), 1)
+    assert.equal(statusChecks, 1)
+    assert.equal(payloads.length, 2)
+    assert.deepEqual(payloads[1], payloads[0])
+    assert.equal(payloads[0].actualPrintSeconds, 118)
+    assert.equal(payloads[0].actualFilamentGrams, 4.25)
+    assert.deepEqual(reopened.listPendingProductionMetrics(), [])
+  } finally {
+    if (reopened) reopened.close()
+    else operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('runner recupera snapshot historico inclusive dead-letter sem consultar impressora ou reativar envio', async () => {
+  const { directory, operations } = await createStore()
+  try {
+    for (const deadLetter of [false, true]) {
+      const commandId = deadLetter ? '43' : '42'
+      const printJobId = `job-${commandId}`
+      const monitor = { printJobId, commandId, printer: { id: 'printer-42' } }
+      operations.queueProductionJobMonitor(monitor)
+      const payload = { status: 'completed', idempotencyKey: `agent-${commandId}-completion`, actualPrintSeconds: 118 }
+      const id = operations.queueProductionMetrics({ printJobId, payload })
+      if (deadLetter) operations.deadLetterProductionMetric(id, '409 divergencia')
+      let polls = 0
+      await runPersistedProductionJobMonitor({
+        monitor, operations,
+        monitorCompletion: async () => { polls += 1; throw new Error('nao deveria consultar') },
+        unpin: async () => {}
+      })
+      assert.equal(polls, 0)
+      assert.deepEqual(operations.listPendingProductionJobMonitors(), [])
+      if (deadLetter) assert.deepEqual(operations.listDeadLetterProductionMetrics()[0].payload, payload)
+      else assert.deepEqual(operations.listPendingProductionMetrics()[0].payload, payload)
+    }
+    assert.equal(operations.getDeadLetterProductionMetricCount(), 1)
+  } finally {
+    operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('falha de unpin apos persistencia nao reativa monitor nem altera captura', async () => {
+  const { directory, operations } = await createStore()
+  try {
+    const monitor = { printJobId: 'job-42', commandId: '42', printer: { id: 'printer-42' } }
+    operations.queueProductionJobMonitor(monitor)
+    await assert.rejects(runPersistedProductionJobMonitor({
+      monitor, operations,
+      monitorCompletion: options => monitorPrintJobCompletion({
+        ...options, context: { apiUrl: 'https://api.example.test', credentials: {} },
+        getStatus: async () => ({ state: 'completed', actualPrintSeconds: 118 })
+      }),
+      unpin: async () => { throw new Error('fixture unpin falhou') }
+    }), /fixture unpin falhou/)
+    assert.deepEqual(operations.listPendingProductionJobMonitors(), [])
+    assert.equal(operations.listPendingProductionMetrics()[0].payload.actualPrintSeconds, 118)
+  } finally {
+    operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('outbox mantem captura definitiva e esgota retries transitórios sem recapturar telemetria', async () => {
+  const { directory, operations } = await createStore()
+  try {
+    const initialTime = Date.now()
+    for (const status of [409, 422, 503]) {
+      const commandId = String(status)
+      const printJobId = `job-${status}`
+      const payload = { commandId, status: 'completed', idempotencyKey: `agent-${commandId}-completion`, actualPrintSeconds: 118 }
+      operations.queueProductionJobMonitor({ printJobId, commandId, printer: { id: 'printer-42' } })
+      operations.queueProductionJobCompletion({ printJobId, commandId, payload })
+      const snapshots = []
+      const report = async (_id, metrics) => {
+        snapshots.push(JSON.parse(JSON.stringify(metrics)))
+        throw Object.assign(new Error(`rejeicao ${status}`), { response: { status } })
+      }
+      await flushPendingProductionMetrics({ operations, report, now: () => initialTime, maxAttempts: 2, random: () => 0.5 })
+      if (status === 503) {
+        assert.equal(operations.listPendingProductionMetrics(20, new Date(initialTime + 10_000).toISOString()).length, 1)
+        await flushPendingProductionMetrics({ operations, report, now: () => initialTime + 10_000, maxAttempts: 2 })
+        assert.equal(snapshots.length, 2)
+        assert.deepEqual(snapshots[1], snapshots[0])
+      } else assert.equal(snapshots.length, 1)
+      assert.deepEqual(operations.listDeadLetterProductionMetrics()[0].payload, payload)
+      assert.deepEqual(operations.listPendingProductionJobMonitors(), [])
+    }
+    assert.equal(operations.getDeadLetterProductionMetricCount(), 3)
+  } finally {
+    operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('falha SQLite no runner preserva monitor sem enviar HTTP e sem recapturar', async () => {
+  const { directory, operations } = await createStore()
+  try {
+    const monitor = { printJobId: 'job-42', commandId: '42', printer: { id: 'printer-42' } }
+    operations.queueProductionJobMonitor(monitor)
+    const fixture = new DatabaseSync(operations.databasePath)
+    fixture.exec("create trigger fail_metric_insert before insert on production_metrics begin select raise(rollback, 'fixture insert rollback'); end")
+    fixture.close()
+    let statusChecks = 0
+    let unpins = 0
+    await assert.rejects(runPersistedProductionJobMonitor({
+      monitor, operations,
+      context: { apiUrl: 'https://api.example.test', credentials: {} },
+      monitorCompletion: options => monitorPrintJobCompletion({ ...options,
+        getStatus: async () => { statusChecks += 1; return { state: 'completed', actualPrintSeconds: 118 } },
+        maxPolls: 2, wait: async () => {}
+      }),
+      unpin: async () => { unpins += 1 }
+    }), /fixture insert rollback/)
+    assert.equal(statusChecks, 1)
+    assert.equal(unpins, 0)
+    assert.equal(operations.listPendingProductionJobMonitors().length, 1)
+    assert.deepEqual(operations.listPendingProductionMetrics(), [])
+    let reports = 0
+    assert.equal(await flushPendingProductionMetrics({ operations, report: async () => { reports += 1 } }), 0)
+    assert.equal(reports, 0)
+  } finally {
+    operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('dois flushes concorrentes usam a mesma captura sem recriar monitor apos resposta perdida', async () => {
+  const { directory, operations } = await createStore()
+  try {
+    const payload = { commandId: '42', status: 'completed', idempotencyKey: 'agent-42-completion', actualPrintSeconds: 118 }
+    operations.queueProductionJobMonitor({ printJobId: 'job-42', commandId: '42', printer: { id: 'printer-42' } })
+    operations.queueProductionJobCompletion({ printJobId: 'job-42', commandId: '42', payload })
+    const snapshots = []
+    let releaseFirst
+    let markFirstStarted
+    const firstStarted = new Promise(resolve => { markFirstStarted = resolve })
+    const firstBlocked = new Promise(resolve => { releaseFirst = resolve })
+    const first = flushPendingProductionMetrics({ operations, report: async (_id, metrics) => {
+      snapshots.push(JSON.parse(JSON.stringify(metrics)))
+      markFirstStarted()
+      await firstBlocked
+      throw new Error('resposta perdida no primeiro flush')
+    } })
+    await firstStarted
+    assert.equal(await flushPendingProductionMetrics({ operations, report: async (_id, metrics) => {
+      snapshots.push(JSON.parse(JSON.stringify(metrics)))
+      return { idempotent: true }
+    } }), 1)
+    releaseFirst()
+    assert.equal(await first, 0)
+    assert.deepEqual(snapshots, [payload, payload])
+    assert.deepEqual(operations.listPendingProductionMetrics(), [])
+    assert.deepEqual(operations.listPendingProductionJobMonitors(), [])
+  } finally {
+    operations.close()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
 })
 
 test(
@@ -359,7 +676,7 @@ test(
 )
 
 test(
-  'conclui com erro seguro comandos interrompidos antes de reiniciar',
+  'recupera inicio interrompido como incerto antes de reiniciar',
   async () => {
     const {
       directory,
@@ -401,6 +718,8 @@ test(
       recovered.result.code,
       'agent_restarted'
     )
+    assert.equal(recovered.result.success, true)
+    assert.equal(recovered.result.result.startConfirmation, 'unconfirmed')
     assert.equal(
       reopened.listPendingCompletions().length,
       1

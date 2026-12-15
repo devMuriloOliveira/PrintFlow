@@ -111,10 +111,24 @@ public sealed class ProductionJobMonitorService
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                await _printers.EnsureConnectedAsync(credentials, monitor.Printer, cancellationToken);
-                var status = JsonSerializer.SerializeToElement(
-                    await _printers.GetStatusAsync(credentials, monitor.Printer, cancellationToken), JsonOptions);
+                JsonElement status;
+                if (string.Equals(monitor.Printer.Protocol, "moonraker", StringComparison.OrdinalIgnoreCase))
+                    status = await GetMoonrakerStatusAsync(credentials, monitor, cancellationToken);
+                else
+                {
+                    await _printers.EnsureConnectedAsync(credentials, monitor.Printer, cancellationToken);
+                    status = JsonSerializer.SerializeToElement(
+                        await _printers.GetStatusAsync(credentials, monitor.Printer, cancellationToken), JsonOptions);
+                }
                 var terminal = NormalizeCompletionState(status);
+                var octoPrintStatusFileName = GetText(status, "file");
+                if (terminal is not null && string.Equals(monitor.Printer.Protocol, "octoprint", StringComparison.OrdinalIgnoreCase) &&
+                    (string.IsNullOrWhiteSpace(monitor.OctoPrintFileName) || string.IsNullOrWhiteSpace(octoPrintStatusFileName) ||
+                        !string.Equals(monitor.OctoPrintFileName, octoPrintStatusFileName, StringComparison.Ordinal)))
+                {
+                    _log?.Invoke($"Estado terminal OctoPrint sem correspondencia de arquivo para Production Job {monitor.PrintJobId}; monitor permanece pendente.");
+                    terminal = null;
+                }
                 if (terminal is not null)
                 {
                     await CompleteAsync(credentials, monitor, status, terminal, cancellationToken);
@@ -138,12 +152,44 @@ public sealed class ProductionJobMonitorService
         throw new TimeoutException($"Monitoramento do Production Job {monitor.PrintJobId} excedeu o limite de polling.{(lastError.Length == 0 ? string.Empty : " Ultimo erro: " + lastError)}");
     }
 
+    private async Task<JsonElement> GetMoonrakerStatusAsync(AgentCredentials credentials, AgentProductionJobMonitor requested,
+        CancellationToken cancellationToken)
+    {
+        // Reload persisted binding on every retry, including after a polling timeout.
+        var monitor = _operationsStore.ListPendingProductionJobMonitors().SingleOrDefault(item =>
+            item.PrintJobId == requested.PrintJobId && item.CommandId == requested.CommandId);
+        if (monitor is null || string.IsNullOrWhiteSpace(monitor.MoonrakerFileName))
+            throw new InvalidDataException("Monitor Moonraker legado ou sem identidade de arquivo exclusivo.");
+        var jobs = await _printers.GetMoonrakerHistoryJobsAsync(credentials, monitor.Printer, monitor.MoonrakerFileName,
+            monitor.MoonrakerHistoryJobId, cancellationToken);
+        if (jobs.Count != 1) return JsonSerializer.SerializeToElement(new { state = "unknown" });
+        var job = jobs[0];
+        if (!_operationsStore.BindMoonrakerHistoryJob(monitor, job.JobId))
+            throw new InvalidDataException("Identidade do monitor Moonraker mudou durante a consulta.");
+        // Disconnect/interrupted history records do not prove the physical printer stopped.
+        var state = job.EndTime is null ? "printing" : job.State switch
+        {
+            "completed" => "completed",
+            "cancelled" => "cancelled",
+            "error" => "failed",
+            "klippy_shutdown" => "failed",
+            _ => "unknown"
+        };
+        return JsonSerializer.SerializeToElement(new
+        {
+            state,
+            actualPrintSeconds = job.PrintDuration,
+            actualFilamentMillimeters = job.FilamentMillimeters
+        });
+    }
+
     private async Task CompleteAsync(AgentCredentials credentials, AgentProductionJobMonitor monitor,
         JsonElement status, string completionState, CancellationToken cancellationToken)
     {
         var payload = new
         {
             status = completionState,
+            commandId = monitor.CommandId,
             idempotencyKey = $"agent-{monitor.CommandId}-completion",
             attemptNo = 1,
             actualPrintSeconds = FindMetric(status, "actualPrintSeconds", "elapsedSeconds", "printSeconds", "print_time", "print_duration") ??

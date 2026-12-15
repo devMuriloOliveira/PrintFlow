@@ -610,15 +610,20 @@ export const handleCommand = async (
 
       let result
       let keepPinnedForMonitor = false
+      let octoPrintUploadAttempted = false
 
       try {
         result =
           await startPrinterJob(
             printer,
-            job
+            job,
+            printer.protocol === 'octoprint' ? { onDispatch: () => { octoPrintUploadAttempted = true } } : undefined
           )
-        keepPinnedForMonitor = result?.background === true
+      } catch (error) {
+        if (printer.protocol !== 'octoprint' || error?.code !== 'printer_operation_timeout' || !octoPrintUploadAttempted) throw error
+        result = { success: true, uploaded: false, started: false, startConfirmation: 'unconfirmed', file: job.printFile?.name }
       } finally {
+        keepPinnedForMonitor = result?.background === true || result?.startConfirmation === 'unconfirmed'
         if (!keepPinnedForMonitor) {
           await fileManager.unpin(
             pinnedFilePath
@@ -627,7 +632,7 @@ export const handleCommand = async (
       }
 
       console.log(
-        'Impressao iniciada.'
+        result?.startConfirmation === 'unconfirmed' ? 'Inicio da impressao aguardando confirmacao.' : 'Impressao iniciada.'
       )
 
       return {

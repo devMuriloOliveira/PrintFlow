@@ -11,12 +11,23 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Contains("--validate-update", StringComparer.OrdinalIgnoreCase) &&
+            AgentUpdateValidation.TryHandle(args, ReadValidationVersion())) return;
+        if (AgentUpdateValidation.IsPendingInstallation(AppContext.BaseDirectory)) return;
         if (NativeDpapi.TryHandle(args)) return;
         if (NativeProtocol.TryHandle(args)) return;
         using var singleInstance = new Mutex(initiallyOwned: true, name: @"Local\FilaAgentHost", createdNew: out var createdNew);
         if (!createdNew) return;
         ApplicationConfiguration.Initialize();
         Application.Run(new AgentApplicationContext(args));
+    }
+
+    private static string ReadValidationVersion()
+    {
+        var package = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "package.json"));
+        if (!File.Exists(package)) return "0.0.0";
+        using var document = JsonDocument.Parse(File.ReadAllText(package));
+        return document.RootElement.GetProperty("version").GetString() ?? "0.0.0";
     }
 }
 

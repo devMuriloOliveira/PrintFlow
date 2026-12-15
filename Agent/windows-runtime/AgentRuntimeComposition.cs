@@ -74,7 +74,7 @@ public sealed class AgentRuntimeComposition : IAsyncDisposable
         _productionJobMonitors = new ProductionJobMonitorService(_cloud, _operations, _printers, _printFiles, log);
         _printerCommands = new AgentPrinterCommandHandler(_cloud, _operations, _printers, _printFiles,
             onPrintJobStarted: (credentials, monitor, token) => _productionJobMonitors.Start(credentials, monitor, token),
-            log: log);
+            log: log, hasActivePrintExecutors: () => _productionJobMonitors.ActiveMonitorCount > 0);
 
         var slicing = new ProductionJobSlicingService(_cloud, _printFiles, environment: GetRuntimeEnvironment(configuration));
         var slicingCommands = new ProductionJobSlicingCommandHandler(_cloud, _operations, slicing);
@@ -84,7 +84,8 @@ public sealed class AgentRuntimeComposition : IAsyncDisposable
 
         _status = new AgentRuntimeStatusState();
         _localServer = new AgentLocalServer(configuration.LocalPort, configuration.AppOrigins, _credentials,
-            () => _status.Snapshot, configuration.Version, _diagnosticsToken, GetDiagnosticsSnapshot);
+            GetLocalStatus, configuration.Version, _diagnosticsToken, GetDiagnosticsSnapshot,
+            new AgentMaintenanceGate(configuration.DataDirectory));
         _realtime = new AgentRealtimeNotificationClient(configuration, log: log);
         _runtime = new AgentRuntimeLoop(startup, _credentials, _cloud, polling, _localServer, _status,
             CreateHeartbeat, log, productionJobMonitors: _productionJobMonitors, realtimeNotifications: _realtime,
@@ -121,12 +122,42 @@ public sealed class AgentRuntimeComposition : IAsyncDisposable
         };
     }
 
+    private AgentLocalStatus GetLocalStatus()
+    {
+        var status = _status.Snapshot;
+        try
+        {
+            // Maintenance checks must observe durable activity on every request, including before reconnect.
+            var activity = _operations.GetMaintenanceActivityCounts();
+            var activePrintJobs = Math.Max(Math.Max(Math.Max(status.ActivePrintJobs, _productionJobMonitors.ActiveMonitorCount),
+                _printers.ActivePrintExecutorCount), activity.PrintJobs);
+            var reason = activity.UnconfirmedStarts > 0 ? "Inicio de impressao sem confirmacao; reconciliacao necessaria."
+                : activePrintJobs > 0 ? "Impressao com monitor local pendente."
+                : activity.ProcessingCommands > 0 ? "Comando local em processamento."
+                : status.UpdateBlockedReason;
+            return status with
+            {
+                ActivePrintJobs = activePrintJobs,
+                UpdateBlocked = status.UpdateBlocked || activePrintJobs > 0 || activity.ProcessingCommands > 0 || activity.UnconfirmedStarts > 0,
+                UpdateBlockedReason = reason
+            };
+        }
+        catch
+        {
+            return status with
+            {
+                UpdateBlocked = true,
+                UpdateBlockedReason = "Nao foi possivel confirmar a atividade local para manutencao."
+            };
+        }
+    }
+
     private object GetHealthSnapshot()
     {
         var now = DateTimeOffset.UtcNow;
         if (_lastHealthSnapshot is not null && now - _lastHealthSnapshotAt < _configuration.HealthSnapshotInterval) return _lastHealthSnapshot;
 
-        var localStatus = _status.Snapshot;
+        var localStatus = GetLocalStatus();
         var counts = _operations.GetPendingCounts();
         var printerStates = _printers.ListConnectionStates();
         var cache = _printFiles.GetStats();
@@ -136,6 +167,7 @@ public sealed class AgentRuntimeComposition : IAsyncDisposable
             status = !localStatus.CloudConnected ? "offline" : deadLetters > 0 || printerStates.Any(state => state.Status != "connected") ? "degraded" : "healthy",
             uptimeSeconds = Math.Max(0, (long)_uptime.Elapsed.TotalSeconds),
             realtimeMode = localStatus.RealtimeMode,
+            capabilities = new { reconcilePrintStart = 1 },
             backend = new { connected = localStatus.CloudConnected, latencyMs = (int?)null },
             sqlite = new { status = "open", schemaVersion = _operations.SchemaVersion },
             outbox = new { pending = counts.Total, deadLetter = deadLetters },
@@ -149,7 +181,7 @@ public sealed class AgentRuntimeComposition : IAsyncDisposable
 
     private object GetDiagnosticsSnapshot()
     {
-        var localStatus = _status.Snapshot;
+        var localStatus = GetLocalStatus();
         var counts = _operations.GetPendingCounts();
         var printerStates = _printers.ListConnectionStates();
         var cache = _printFiles.GetStats();

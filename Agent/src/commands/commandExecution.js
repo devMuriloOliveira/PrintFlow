@@ -3,7 +3,10 @@ import {
 } from './commandHandler.js'
 import { sanitizeLogValue } from '../logging/fileLogger.js'
 
-const inProgressResult = () => ({
+const inProgressResult = command => command.type === 'start_print' ? {
+  success: true,
+  result: { started: false, startConfirmation: 'unconfirmed' }
+} : ({
   success: false,
   error:
     'Comando ja estava em processamento local. A execucao nao foi repetida por seguranca.'
@@ -39,7 +42,7 @@ export const executeAgentCommand = async (
     'processing'
   ) {
     const result =
-      inProgressResult()
+      inProgressResult(command)
 
     operations.queueCompletion(
       command.id,
@@ -55,7 +58,8 @@ export const executeAgentCommand = async (
       context
     )
 
-  if (command.type === 'start_print' && result?.success !== false && typeof context.onPrintJobStarted === 'function') {
+  const startUnconfirmed = result?.startUnconfirmed === true || result?.startConfirmation === 'unconfirmed' || result?.result?.startConfirmation === 'unconfirmed'
+  if (command.type === 'start_print' && result?.success !== false && !startUnconfirmed && typeof context.onPrintJobStarted === 'function') {
     context.onPrintJobStarted({ command, result })
   }
 

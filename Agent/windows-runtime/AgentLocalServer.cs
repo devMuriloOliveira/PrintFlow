@@ -22,6 +22,7 @@ public sealed partial class AgentLocalServer : IAsyncDisposable
     private readonly Func<AgentLocalStatus> _getStatus;
     private readonly Func<object>? _getDiagnostics;
     private readonly string _version;
+    private readonly AgentMaintenanceGate? _maintenance;
     private readonly Stopwatch _uptime = Stopwatch.StartNew();
     private readonly CancellationTokenSource _stop = new();
     private readonly int _port;
@@ -29,8 +30,9 @@ public sealed partial class AgentLocalServer : IAsyncDisposable
     private int _disposed;
 
     public AgentLocalServer(int port, IEnumerable<string> allowedOrigins, AgentCredentialStore credentials,
-        Func<AgentLocalStatus>? getStatus = null, string version = "0.1.37",
-        AgentDiagnosticsTokenStore? diagnosticsToken = null, Func<object>? getDiagnostics = null)
+        Func<AgentLocalStatus>? getStatus = null, string version = "0.1.38",
+        AgentDiagnosticsTokenStore? diagnosticsToken = null, Func<object>? getDiagnostics = null,
+        AgentMaintenanceGate? maintenance = null)
     {
         _port = port is >= 1 and <= 65535 ? port : 17873;
         _listener = new TcpListener(IPAddress.Loopback, _port);
@@ -40,6 +42,7 @@ public sealed partial class AgentLocalServer : IAsyncDisposable
         _getStatus = getStatus ?? (() => new AgentLocalStatus());
         _getDiagnostics = getDiagnostics;
         _version = string.IsNullOrWhiteSpace(version) ? "0.0.0" : version.Trim();
+        _maintenance = maintenance;
     }
 
     public int Port => _port;
@@ -99,7 +102,10 @@ public sealed partial class AgentLocalServer : IAsyncDisposable
                         updateBlockedReason = status.UpdateBlockedReason,
                         cloudConnected = status.CloudConnected,
                         realtimeMode = status.RealtimeMode,
-                        activePrintJobs = Math.Max(0, status.ActivePrintJobs)
+                        activePrintJobs = Math.Max(0, status.ActivePrintJobs),
+                        maintenanceProtocol = _maintenance is null ? 0 : AgentMaintenanceGate.ProtocolVersion,
+                        maintenanceScope = _maintenance?.Scope,
+                        processId = Environment.ProcessId
                     }, origin, cancellationToken);
                     return;
                 }

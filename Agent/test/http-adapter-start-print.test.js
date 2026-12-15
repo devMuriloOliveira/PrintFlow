@@ -123,8 +123,10 @@ test('OctoPrint envia arquivo para /api/files/local com print=true', async () =>
 
         assert.equal(
           result.started,
-          true
+          false
         )
+        assert.equal(result.uploaded, true)
+        assert.equal(result.startConfirmation, 'unconfirmed')
       }
     )
 

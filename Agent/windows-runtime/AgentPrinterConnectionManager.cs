@@ -99,6 +99,7 @@ public sealed class AgentPrinterConnectionManager : IAsyncDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, AgentPrinterHeartbeatState> _connectionStates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Session> _sessions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<Task> _printExecutors = [];
     private readonly object _sessionGate = new();
     private bool _disposed;
 
@@ -113,6 +114,17 @@ public sealed class AgentPrinterConnectionManager : IAsyncDisposable
     }
 
     public int ActiveConnectionCount { get { lock (_sessionGate) return _sessions.Count; } }
+    public int ActivePrintExecutorCount
+    {
+        get
+        {
+            lock (_sessionGate)
+            {
+                _printExecutors.RemoveWhere(task => task.IsCompleted);
+                return _printExecutors.Count;
+            }
+        }
+    }
     public IReadOnlyList<AgentPrinterHeartbeatState> ListConnectionStates() =>
         _connectionStates.Values.OrderBy(state => state.ConnectionKey, StringComparer.OrdinalIgnoreCase).ToArray();
 
@@ -220,13 +232,51 @@ public sealed class AgentPrinterConnectionManager : IAsyncDisposable
         }
 
         if (session.Marlin is not null)
-            return await _marlin.StartPrintAsync(session.Marlin, localPath, fileName, format, cancellationToken);
+        {
+            var result = await _marlin.StartPrintAsync(session.Marlin, localPath, fileName, format, cancellationToken);
+            // Keep the task independently of its session: disconnect/cancel can return
+            // while a serial write is still unwinding and must not authorize maintenance.
+            if (session.Marlin.ActivePrintCompletion is { } completion)
+            {
+                lock (_sessionGate)
+                {
+                    _printExecutors.RemoveWhere(task => task.IsCompleted);
+                    _printExecutors.Add(completion);
+                }
+            }
+            return result;
+        }
 
         if (session.Http is not null)
             return await _http.StartPrintAsync(session.Http, localPath, fileName, checksum, cancellationToken);
 
         throw new InvalidOperationException("Sessao de impressora indisponivel.");
     }, cancellationToken);
+
+    public async Task<IReadOnlyList<MoonrakerHistoryJob>> GetMoonrakerHistoryJobsAsync(AgentCredentials credentials,
+        AgentPrinterDescriptor printer, string fileName, string? historyJobId = null, CancellationToken cancellationToken = default)
+    {
+        await EnsureConnectedAsync(credentials, printer, cancellationToken);
+        var normalized = printer.Normalize();
+        var key = normalized.ConnectionKey ?? throw new InvalidDataException("Impressora invalida para operacao.");
+        var gate = _locks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+        HttpPrinterConnection connection;
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            ThrowIfDisposed();
+            Session? session;
+            lock (_sessionGate) _sessions.TryGetValue(key, out session);
+            if (session?.Http is not { Protocol: "moonraker" } http || !http.Connected)
+                throw new InvalidOperationException("Historico disponivel apenas para Moonraker.");
+            connection = http;
+        }
+        finally { gate.Release(); }
+
+        // History may require many HTTP pages. Do not hold the per-printer command gate
+        // while reading it, so pause/resume/cancel can still reach the printer.
+        return await _http.GetMoonrakerHistoryJobsAsync(connection, fileName, historyJobId, cancellationToken);
+    }
 
     public Task<object> PauseAsync(AgentCredentials credentials, AgentPrinterDescriptor printer,
         CancellationToken cancellationToken = default) => ExecuteControlAsync(credentials, printer, "pause", cancellationToken);

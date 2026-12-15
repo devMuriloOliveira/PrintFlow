@@ -160,8 +160,9 @@ public static class OrcaGcodeMetricsReader
     private static readonly Regex TotalEstimatedDuration = new(@";\s*total estimated time\s*:\s*([^\r\n;]+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(3));
     private static readonly Regex ModelPrintingDuration = new(@";\s*model printing time\s*:\s*([^\r\n;]+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(3));
     private static readonly Regex DurationParts = new(@"^\s*(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(3));
-    private static readonly Regex FilamentGrams = new(@";\s*total filament used\s*\[g\]\s*=\s*([\d.,]+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(3));
-    private static readonly Regex FilamentMillimeters = new(@";\s*filament used\s*\[mm\]\s*=\s*([\d.,]+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(3));
+    private static readonly Regex TotalFilamentGrams = new(@";[ \t]*total filament used[ \t]*\[g\][ \t]*=[ \t]*([^\r\n;]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(3));
+    private static readonly Regex FilamentGrams = new(@";[ \t]*filament used[ \t]*\[g\][ \t]*=[ \t]*([^\r\n;]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(3));
+    private static readonly Regex FilamentMillimeters = new(@";[ \t]*filament used[ \t]*\[mm\][ \t]*=[ \t]*([^\r\n;]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(3));
 
     public static OrcaGcodeMetrics Parse(string? text)
     {
@@ -179,10 +180,12 @@ public static class OrcaGcodeMetricsReader
                     DurationPart(parts.Groups[3]) * 60 + DurationPart(parts.Groups[4]);
             }
         }
-        return new OrcaGcodeMetrics(seconds, NumberAfter(FilamentGrams, source), NumberAfter(FilamentMillimeters, source));
+        var gramsPattern = TotalFilamentGrams.IsMatch(source) ? TotalFilamentGrams : FilamentGrams;
+        return new OrcaGcodeMetrics(seconds, NumberAfter(gramsPattern, source), NumberAfter(FilamentMillimeters, source));
     }
 
-    public static async Task<OrcaGcodeMetrics> ReadAsync(string inputPath, CancellationToken cancellationToken = default)
+    public static async Task<OrcaGcodeMetrics> ReadAsync(string inputPath, CancellationToken cancellationToken = default,
+        int? plateIndex = null)
     {
         if (!Path.GetFileName(inputPath).EndsWith(".gcode.3mf", StringComparison.OrdinalIgnoreCase))
             return Parse(await File.ReadAllTextAsync(inputPath, cancellationToken));
@@ -190,21 +193,39 @@ public static class OrcaGcodeMetricsReader
         await using var file = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         using var archive = new ZipArchive(file, ZipArchiveMode.Read, leaveOpen: false);
-        var gcode = archive.Entries
-            .Where(entry => entry.FullName.StartsWith("Metadata/plate_", StringComparison.OrdinalIgnoreCase) &&
-                entry.FullName.EndsWith(".gcode", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(entry => entry.FullName, StringComparer.OrdinalIgnoreCase)
-            .FirstOrDefault();
-        if (gcode is null) throw new InvalidDataException("Artefato gcode.3mf nao contem G-code de placa.");
+        var (gcode, _) = ResolvePlateEntry(archive, plateIndex);
         await using var stream = gcode.Open();
         using var reader = new StreamReader(stream);
         return Parse(await reader.ReadToEndAsync(cancellationToken));
     }
 
+    internal static (ZipArchiveEntry Entry, int PlateIndex) ResolvePlateEntry(ZipArchive archive, int? plateIndex)
+    {
+        if (plateIndex is < 1) throw new InvalidDataException("plateIndex deve ser um inteiro a partir de 1.");
+        var plates = archive.Entries.Select(entry => (Entry: entry, Match: Regex.Match(entry.FullName,
+                @"^Metadata/plate_([1-9][0-9]*)\.gcode$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2))))
+            .Where(item => item.Match.Success)
+            .Select(item => (item.Entry, PlateIndex: int.TryParse(item.Match.Groups[1].Value, NumberStyles.None,
+                CultureInfo.InvariantCulture, out var index) ? index : 0)).ToArray();
+        if (plates.Length == 0) throw new InvalidDataException("Artefato gcode.3mf nao contem G-code de placa.");
+        if (plates.Any(item => item.PlateIndex == 0) || plates.GroupBy(item => item.PlateIndex).Any(group => group.Count() != 1))
+            throw new InvalidDataException("Artefato gcode.3mf contem identificadores de placa invalidos ou duplicados.");
+        if (plateIndex is { } selected)
+            return plates.SingleOrDefault(item => item.PlateIndex == selected) is { Entry: not null } plate
+                ? plate : throw new InvalidDataException($"Artefato gcode.3mf nao contem a placa {selected} selecionada.");
+        if (plates.Length != 1)
+            throw new InvalidDataException("Artefato gcode.3mf contem múltiplas placas; escolha uma placa no cadastro do produto antes de preparar a impressao.");
+        return plates[0];
+    }
+
     private static double? NumberAfter(Regex pattern, string source)
     {
-        var match = pattern.Match(source);
-        return match.Success ? Number(match.Groups[1].Value.Replace(',', '.')) : null;
+        var matches = pattern.Matches(source);
+        if (matches.Count != 1) return null;
+        // Orca uses invariant decimal points. Commas can separate per-filament values;
+        // treating them as decimal separators or reading only a prefix invents a total.
+        var value = Number(matches[0].Groups[1].Value);
+        return value is >= 0 ? value : null;
     }
 
     private static double? Number(string value) =>

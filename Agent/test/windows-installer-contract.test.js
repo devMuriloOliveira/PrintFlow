@@ -192,13 +192,22 @@ test('setup baixa Orca oficial fixado, evita executar pacote Store e valida slic
   assert.match(runtime, /ResolveConfiguredExecutable/)
 })
 
-test('setup preserva a instalação anterior se upgrade ou health falhar', async () => {
+test('setup permite rollback antes da ativacao e preserva dados atuais se health falhar depois', async () => {
   const setup = await read('windows-setup/Program.cs')
 
   assert.match(setup, /Directory\.Move\(root, backup\)/)
   assert.match(setup, /Directory\.Move\(backup, root\)/)
   assert.match(setup, /EnsureNoActivePrintJobs\(root, localPort\)/)
   assert.match(setup, /WaitForHealth/)
+  const install = setup.slice(setup.indexOf('private static int Install('), setup.indexOf('private static void ValidateUpdateCandidate('))
+  assert.ok(install.indexOf('databaseSnapshot.Capture()') < install.indexOf('Directory.Move(root, backup)'))
+  assert.ok(install.indexOf('ValidateUpdateCandidate(installedHost') < install.indexOf('databaseSnapshot.BeginActivation()'))
+  assert.ok(install.indexOf('databaseSnapshot.BeginActivation()') < install.indexOf('File.Delete(pendingPath)'))
+  assert.ok(install.indexOf('File.Delete(pendingPath)') < install.indexOf('StartTask(taskName)'))
+  const failure = install.slice(install.indexOf('catch (Exception installError)'))
+  assert.ok(failure.indexOf('if (databaseSnapshot.ActivationStarted)') < failure.indexOf('StopTask(taskName)'))
+  assert.match(failure, /databaseSnapshot\.Restore\(\)/)
+  assert.match(failure, /startupLease is null \|\| !File\.Exists\(pendingPath\)/)
 })
 
 test('desinstalação preserva dados locais por padrão e só apaga com escolha explícita', async () => {
@@ -362,7 +371,8 @@ test('updates pedem confirmação quando iniciadas pelo cliente', async () => {
   assert.match(setup, /if \(!updateMutexCreated\) return 0;/)
   assert.match(setup, /Local\\FilaAgentInstall/)
   assert.match(setup, /if \(!installMutexCreated\) return 0;/)
-  assert.match(setup, /if \(installing \|\| checkingUpdates\)/)
+  assert.match(setup, /recovering = args\.Contains\("--recover-legacy-update"/)
+  assert.match(setup, /if \(installing \|\| checkingUpdates \|\| recovering\)/)
   assert.match(setup, /new SignedUpdateService\(ReadArgument\(args, "--test-release-api"\), testMode, testDataDirectory,[\s\S]*apiUrl, taskName, localPort, !args\.Contains\("--update-worker"/)
   assert.match(updater, /Path\.Combine\(_dataDirectory, "updates", latest\.ToString\(\)\)/)
   assert.match(updater, /Path\.Combine\(_dataDirectory, "updates", "update-history\.jsonl"\)/)
@@ -439,8 +449,11 @@ test('release tool constrói, valida, assina e publica os artefatos C# sem Power
   ]) assert.ok(workflow.includes(fragment), `workflow sem ${fragment}`)
   assert.ok(ciWorkflow.includes('Fila-Agent-Setup.exe --validate-embedded-package'))
   assert.ok(workflow.includes('secrets.FILA_AGENT_DEV_CERT_PFX_BASE64 || secrets.PRINTFLOW_AGENT_DEV_CERT_PFX_BASE64'))
-  const baselineScript = await read('scripts/prepare-agent-upgrade-baseline.mjs')
-  assert.match(baselineScript, /agent-v0\.1\.34/)
+  const { selectAgentUpgradeBaseline } = await import('../scripts/prepare-agent-upgrade-baseline.mjs')
+  assert.equal(selectAgentUpgradeBaseline([
+    { tagName: 'agent-v0.1.34', isDraft: false, isPrerelease: false },
+    { tagName: 'agent-v0.1.37', isDraft: false, isPrerelease: false }
+  ], 'agent-v0.1.38'), 'agent-v0.1.37')
   assert.match(workflow, /prepare-agent-upgrade-baseline\.mjs/)
   assert.ok(tool.includes('Environment.GetEnvironmentVariable("FILA_AGENT_DEV_CERT_PFX_BASE64") ??'))
   assert.ok(tool.includes('Environment.GetEnvironmentVariable("PRINTFLOW_AGENT_DEV_CERT_PFX_BASE64")'))

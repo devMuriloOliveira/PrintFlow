@@ -16,7 +16,7 @@ internal static class Program
     {
         try
         {
-            if (args.Length == 0) throw new ArgumentException("Comando obrigatorio: package, export-dev-certificate, validate-release, prepare-release ou publish-release.");
+            if (args.Length == 0) throw new ArgumentException("Comando obrigatorio: package, export-dev-certificate, verify-release-source, validate-release, prepare-release ou publish-release.");
             switch (args[0].ToLowerInvariant())
             {
                 case "package":
@@ -28,6 +28,9 @@ internal static class Program
                     return 0;
                 case "validate-release":
                     await ValidateReleaseAsync(args.Skip(1).ToArray());
+                    return 0;
+                case "verify-release-source":
+                    await VerifyReleaseSourceAsync(args.Skip(1).ToArray());
                     return 0;
                 case "prepare-release":
                     await PrepareReleaseAsync(args.Skip(1).ToArray());
@@ -285,6 +288,26 @@ internal static class Program
         }
     }
 
+    private static async Task VerifyReleaseSourceAsync(string[] args)
+    {
+        var tag = ReadOption(args, "--tag") ?? Environment.GetEnvironmentVariable("FILA_AGENT_RELEASE_TAG") ?? "";
+        if (!System.Text.RegularExpressions.Regex.IsMatch(tag, @"^agent-v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$"))
+            throw new InvalidOperationException("Tag do Agent invalida.");
+        var git = FindOnPath("git.exe") ?? FindOnPath("git") ?? throw new FileNotFoundException("Git nao encontrado no PATH.");
+        var workingDirectory = Directory.GetCurrentDirectory();
+        var tagCommit = await RunAsync(git, ["rev-parse", "--verify", $"refs/tags/{tag}^{{commit}}"], workingDirectory, TimeSpan.FromSeconds(15));
+        if (tagCommit.ExitCode != 0) throw new InvalidOperationException("Tag do Agent ausente ou invalida.");
+        var head = await RunAsync(git, ["rev-parse", "--verify", "HEAD"], workingDirectory, TimeSpan.FromSeconds(15));
+        if (head.ExitCode != 0) throw new InvalidOperationException("HEAD do checkout invalido.");
+        var headCommit = head.Details.Trim();
+        if (!string.Equals(tagCommit.Details.Trim(), headCommit, StringComparison.Ordinal))
+            throw new InvalidOperationException("HEAD diverge da tag do Agent.");
+        if (string.Equals(Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME"), "push", StringComparison.Ordinal) &&
+            !string.Equals(Environment.GetEnvironmentVariable("GITHUB_SHA"), headCommit, StringComparison.Ordinal))
+            throw new InvalidOperationException("HEAD diverge do commit do evento de push.");
+        Console.WriteLine($"Origem da release validada: {tag} {headCommit}.");
+    }
+
     private static async Task ValidateReleaseAsync(string[] args)
     {
         var agentRoot = FindAgentRoot();
@@ -456,7 +479,7 @@ internal static class Program
         var createArguments = new List<string> { "release", "create", tag };
         createArguments.AddRange(artifactPaths);
         createArguments.AddRange(["--repo", repository, "--verify-tag", "--title", $"Fila Agent {tag} - Early Access / Pilot", "--notes",
-            "Assinatura Early Access com certificado de desenvolvimento Fila Agent. As instalações anteriores continuam compatíveis durante a transição; o certificado de assinatura permanece o mesmo para permitir atualização das versões já instaladas. PRODUCTION_TRUSTED permanece pendente de certificado Code Signing confiável."]);
+            "Assinatura Early Access com certificado de desenvolvimento Fila Agent. Compatibilidade de impressoras, firmware e atualizacao deve ser validada no piloto para cada combinacao de versoes. PRODUCTION_TRUSTED permanece pendente de certificado Code Signing confiavel."]);
         var created = await RunGhAsync(createArguments, repositoryRoot, testCase);
         if (created.ExitCode != 0) throw new InvalidOperationException($"Publicacao da release falhou: {created.Details}");
         Console.WriteLine(created.Details);
@@ -481,7 +504,7 @@ internal static class Program
         }
         if (operation == "download" && testCase == "download_failure") return new CommandResult(1, "DOWNLOAD_FAILED");
         if (operation == "create")
-            return new CommandResult(0, "CREATE_CALLED " + string.Join(" ", arguments.Skip(3).TakeWhile(argument => argument != "--repo").Select(Path.GetFileName)));
+            return new CommandResult(0, "CREATE_CALLED " + string.Join(" ", arguments.Skip(3).TakeWhile(argument => argument != "--repo").Select(Path.GetFileName)) + Environment.NewLine + arguments[^1]);
         return new CommandResult(1, "Unexpected gh operation");
     }
 

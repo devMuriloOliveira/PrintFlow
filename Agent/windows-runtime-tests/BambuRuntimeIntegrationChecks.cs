@@ -11,6 +11,55 @@ using System.Text.Json;
 
 internal static class BambuRuntimeIntegrationChecks
 {
+    public static async Task RunSubscriptionChecksAsync(Action<bool, string> check)
+    {
+        const string serial = "PFSUBSCRIPTION001";
+        const string accessCode = "SUBSCRIPTION-FIXTURE-SECRET";
+        foreach (var accepted in new[] { false, true })
+        {
+            var factory = new FakeBambuMqttClientFactory(subscriptionAccepted: accepted);
+            var uploader = new FakeBambuFtpsUploader([]);
+            var adapter = new FilaAgent.Runtime.BambuPrinterAdapterService(factory, uploader,
+                new Dictionary<string, string?>());
+            FilaAgent.Runtime.BambuPrinterConnection? connection = null;
+            InvalidOperationException? rejected = null;
+            try
+            {
+                try
+                {
+                    connection = await adapter.ConnectAsync(
+                        new FilaAgent.Runtime.BambuPrinterDescriptor("192.168.1.50", serial), accessCode);
+                }
+                catch (InvalidOperationException error) { rejected = error; }
+                var client = factory.Clients.Single();
+
+                if (!accepted)
+                {
+                    check(connection is null && rejected is not null &&
+                        rejected.Message.Contains("assinatura", StringComparison.OrdinalIgnoreCase) &&
+                        !rejected.Message.Contains(accessCode, StringComparison.Ordinal),
+                        "Bambu nao retorna conexao utilizavel quando a assinatura MQTT e recusada");
+                    check(client.Disposed && !client.IsConnected &&
+                        client.Published.Count == 0 && uploader.Uploads.Count == 0,
+                        "Bambu limpa sessao recusada sem consultar status, publicar comando ou enviar arquivo");
+                }
+                else
+                {
+                    check(connection is { Connected: true } && rejected is null &&
+                        client.Subscriptions.SequenceEqual([($"device/{serial}/report", 0)]),
+                        "Bambu preserva conexao com assinatura report concedida em QoS 0");
+                    var status = await adapter.GetStatusAsync(connection!);
+                    check(status.State == "RUNNING" && client.Published.Count == 1 && uploader.Uploads.Count == 0,
+                        "Bambu consulta telemetria apos assinatura concedida sem comando fisico");
+                }
+            }
+            finally
+            {
+                if (connection is not null) await adapter.DisconnectAsync(connection);
+            }
+        }
+    }
+
     public static async Task RunMqttAsync(Action<bool, string> check)
     {
         var mqttSerial = "PFLOCALMQTT001";
@@ -52,6 +101,36 @@ internal static class BambuRuntimeIntegrationChecks
                 "sessão MQTTnet real transmite pause/resume/stop no tópico de request");
             await adapter.DisconnectAsync(connection);
             await broker.Completion.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+
+        await using (var broker = await LocalMqttTlsBroker.StartAsync(certificate, mqttSerial, mqttSecret, subscriptionResult: 0x80))
+        {
+            var adapter = new FilaAgent.Runtime.BambuPrinterAdapterService(
+                new FilaAgent.Runtime.MqttNetBambuClientFactory(ValidateFixtureCertificate),
+                new FilaAgent.Runtime.FluentFtpBambuUploader(ValidateFixtureCertificate));
+            FilaAgent.Runtime.BambuPrinterConnection? connection = null;
+            InvalidOperationException? rejected = null;
+            try
+            {
+                try
+                {
+                    connection = await adapter.ConnectAsync(
+                        new FilaAgent.Runtime.BambuPrinterDescriptor("127.0.0.1", mqttSerial, broker.Port), mqttSecret);
+                }
+                catch (InvalidOperationException error) { rejected = error; }
+
+                check(connection is null && rejected is not null &&
+                    rejected.Message.Contains("assinatura", StringComparison.OrdinalIgnoreCase) &&
+                    !rejected.Message.Contains(mqttSecret, StringComparison.Ordinal),
+                    "Bambu rejeita SUBACK 0x80 sem expor o LAN Access Code nem retornar conexao utilizavel");
+                await broker.Completion.WaitAsync(TimeSpan.FromSeconds(3));
+                check(broker.Connected && broker.Authenticated && !broker.Subscribed && broker.Disconnected && broker.Published.Count == 0,
+                    "Bambu encerra sessao apos assinatura recusada sem publicar status ou comandos fisicos");
+            }
+            finally
+            {
+                if (connection is not null) await adapter.DisconnectAsync(connection);
+            }
         }
     }
 
@@ -119,18 +198,21 @@ internal static class BambuRuntimeIntegrationChecks
         private readonly X509Certificate2 _certificate;
         private readonly string _serial;
         private readonly string _accessCode;
+        private readonly byte _subscriptionResult;
         private readonly Task _runTask;
         private readonly ConcurrentQueue<string> _published = new();
         private int _connected;
         private int _authenticated;
         private int _subscribed;
+        private int _disconnected;
 
-        private LocalMqttTlsBroker(TcpListener listener, X509Certificate2 certificate, string serial, string accessCode)
+        private LocalMqttTlsBroker(TcpListener listener, X509Certificate2 certificate, string serial, string accessCode, byte subscriptionResult)
         {
             _listener = listener;
             _certificate = certificate;
             _serial = serial;
             _accessCode = accessCode;
+            _subscriptionResult = subscriptionResult;
             Port = ((IPEndPoint)listener.LocalEndpoint).Port;
             _runTask = Task.Run(RunAsync);
         }
@@ -139,15 +221,16 @@ internal static class BambuRuntimeIntegrationChecks
         public bool Connected => Volatile.Read(ref _connected) == 1;
         public bool Authenticated => Volatile.Read(ref _authenticated) == 1;
         public bool Subscribed => Volatile.Read(ref _subscribed) == 1;
+        public bool Disconnected => Volatile.Read(ref _disconnected) == 1;
         public string? TlsError { get; private set; }
         public IReadOnlyList<string> Published => _published.ToArray();
         public Task Completion => _runTask;
 
-        public static Task<LocalMqttTlsBroker> StartAsync(X509Certificate2 certificate, string serial, string accessCode)
+        public static Task<LocalMqttTlsBroker> StartAsync(X509Certificate2 certificate, string serial, string accessCode, byte subscriptionResult = 0x00)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
-            return Task.FromResult(new LocalMqttTlsBroker(listener, certificate, serial, accessCode));
+            return Task.FromResult(new LocalMqttTlsBroker(listener, certificate, serial, accessCode, subscriptionResult));
         }
 
         private async Task RunAsync()
@@ -184,9 +267,10 @@ internal static class BambuRuntimeIntegrationChecks
                 else if (type == 8)
                 {
                     var (topic, qos) = ParseSubscribe(packet.Payload);
-                    if (topic == $"device/{_serial}/report" && qos == 0) Interlocked.Exchange(ref _subscribed, 1);
+                    if (topic == $"device/{_serial}/report" && qos == 0 && _subscriptionResult == 0x00)
+                        Interlocked.Exchange(ref _subscribed, 1);
                     var packetId = packet.Payload.AsSpan(0, 2).ToArray();
-                    await WritePacketAsync(tls, 0x90, [.. packetId, 0x00], timeout.Token);
+                    await WritePacketAsync(tls, 0x90, [.. packetId, _subscriptionResult], timeout.Token);
                 }
                 else if (type == 3)
                 {
@@ -205,6 +289,7 @@ internal static class BambuRuntimeIntegrationChecks
                 }
                 else if (type == 14)
                 {
+                    Interlocked.Exchange(ref _disconnected, 1);
                     return;
                 }
             }

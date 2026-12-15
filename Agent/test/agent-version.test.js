@@ -33,6 +33,18 @@ test('mantem package, configuracao e host Windows na mesma versao', async () => 
   ))
 
   assert.equal(packageJson.version, AGENT_VERSION)
+  const lock = JSON.parse(await readFile(new URL('../package-lock.json', import.meta.url), 'utf8'))
+  assert.equal(lock.version, AGENT_VERSION)
+  assert.equal(lock.packages[''].version, AGENT_VERSION)
+  const versionChecks = [
+    ['../windows-runtime/AgentConfiguration.cs', /version \?\? "([^"]+)"/],
+    ['../windows-runtime/AgentLocalServer.cs', /string version = "([^"]+)"/],
+    ['../windows-runtime/AgentCloudClient.cs', /ProductInfoHeaderValue\("Fila-Agent", "([^"]+)"\)/]
+  ]
+  for (const [path, pattern] of versionChecks) {
+    const source = await readFile(new URL(path, import.meta.url), 'utf8')
+    assert.equal(source.match(pattern)?.[1], AGENT_VERSION, path)
+  }
 })
 
 test('separa DEVELOPMENT e rejeita endpoints inseguros em PRODUCTION', () => {

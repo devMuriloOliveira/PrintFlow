@@ -1101,7 +1101,7 @@ const startPrinterJobUnsafe =
   async (
     printer,
     job,
-    { signal } = {}
+    { signal, onDispatch } = {}
   ) => {
     const entry =
       getActiveConnection(
@@ -1130,7 +1130,7 @@ const startPrinterJobUnsafe =
           .startPrint(
             entry.connection,
             job,
-            { signal }
+            { signal, onDispatch }
         )
     } catch (
       error
@@ -1366,8 +1366,8 @@ export const getPrinterStatus = async printer => {
   return status
 }
 
-export const startPrinterJob = (printer, job) =>
-  printerOperation(printer, 'startPrint', signal => startPrinterJobUnsafe(printer, job, { signal }))
+export const startPrinterJob = (printer, job, options = {}) =>
+  printerOperation(printer, 'startPrint', signal => startPrinterJobUnsafe(printer, job, { ...options, signal }))
 
 export const pausePrinter = printer =>
   printerOperation(printer, 'control', signal => pausePrinterUnsafe(printer, { signal }))

@@ -17,6 +17,8 @@ test('publicacao cria a release quando ausente', () => {
   assert.match(result.stdout, /Fila-Agent-Setup\.exe/)
   assert.match(result.stdout, /Fila-Agent-Transition-Setup\.exe/)
   assert.match(result.stdout, /PrintFlow-Agent-Setup\.exe/)
+  assert.match(result.stdout, /Compatibilidade.*validada no piloto/)
+  assert.doesNotMatch(result.stdout, /instalações anteriores continuam compatíveis/)
 })
 
 for (const [scenario, expected] of [

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\windows-runtime\FilaAgent.Runtime.csproj" />
+    <Compile Include="..\windows-setup\AgentUpdateDatabaseSnapshot.cs" Link="AgentUpdateDatabaseSnapshot.cs" />
+    <Compile Include="..\windows-setup\AgentUpdateStartupLease.cs" Link="AgentUpdateStartupLease.cs" />
+    <Compile Include="..\windows-setup\AgentLegacyUpdatePreflight.cs" Link="AgentLegacyUpdatePreflight.cs" />
+    <Compile Include="..\windows-setup\AgentLegacyStartupBarrier.cs" Link="AgentLegacyStartupBarrier.cs" />
+    <Compile Include="..\windows-setup\AgentLegacyHandleRename.cs" Link="AgentLegacyHandleRename.cs" />
+    <Compile Include="..\windows-setup\AgentLegacyTransitionJournal.cs" Link="AgentLegacyTransitionJournal.cs" />
+    <Compile Include="..\windows-setup\AgentLegacyExecutableBackup.cs" Link="AgentLegacyExecutableBackup.cs" />
+    <Compile Include="..\windows-setup\AgentLegacyRecoveryStage.cs" Link="AgentLegacyRecoveryStage.cs" />
+    <Compile Include="..\windows-setup\AgentLegacyPreActivationRecovery.cs" Link="AgentLegacyPreActivationRecovery.cs" />
+    <Compile Include="..\windows-setup\AgentLegacyAssistedTransition.cs" Link="AgentLegacyAssistedTransition.cs" />
+  </ItemGroup>
+</Project>

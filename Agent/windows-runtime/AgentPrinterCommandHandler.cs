@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -11,19 +13,27 @@ public sealed class AgentPrinterCommandHandler(
     NetworkDiscoveryService? networkDiscovery = null,
     UsbDiscoveryService? usbDiscovery = null,
     Action<AgentCredentials, AgentProductionJobMonitor, CancellationToken>? onPrintJobStarted = null,
-    Action<string>? log = null) : IDisposable
+    Action<string>? log = null,
+    TimeSpan? octoPrintStartConfirmationTimeout = null,
+    TimeSpan? octoPrintStartConfirmationPollInterval = null,
+    Func<bool>? hasActivePrintExecutors = null) : IDisposable
 {
     private readonly NetworkDiscoveryService _networkDiscovery = networkDiscovery ?? new NetworkDiscoveryService();
     private readonly UsbDiscoveryService _usbDiscovery = usbDiscovery ?? new UsbDiscoveryService();
     private readonly bool _ownsNetworkDiscovery = networkDiscovery is null;
     private readonly Action<AgentCredentials, AgentProductionJobMonitor, CancellationToken>? _onPrintJobStarted = onPrintJobStarted;
     private readonly Action<string>? _log = log;
+    private readonly TimeSpan _octoPrintStartConfirmationTimeout = octoPrintStartConfirmationTimeout ?? TimeSpan.FromSeconds(20);
+    private readonly TimeSpan _octoPrintStartConfirmationPollInterval = octoPrintStartConfirmationPollInterval ?? TimeSpan.FromMilliseconds(500);
+    private readonly AgentPrintStartReconciliationHandler _startReconciliation = new(operationsStore,
+        () => printers.ActivePrintExecutorCount > 0 || hasActivePrintExecutors?.Invoke() == true);
     private static readonly HashSet<string> SupportedCommands = new(StringComparer.Ordinal)
     {
         "connect_printer",
         "disconnect_printer",
         "discover_printers",
         "start_print",
+        "reconcile_print_start",
         "printer_status",
         "printer_pause",
         "printer_resume",
@@ -98,6 +108,10 @@ public sealed class AgentPrinterCommandHandler(
     {
         if (commandType == "discover_printers")
             return await DiscoverPrintersAsync(credentials, GetRequiredText(command, "id"), cancellationToken);
+
+        if (commandType == "reconcile_print_start")
+            return _startReconciliation.Execute(credentials, GetRequiredText(command, "id"),
+                TryGetProperty(command, "payload", out var reconciliationPayload) ? reconciliationPayload : default);
 
         if (!TryGetProperty(command, "payload", out var payload) || payload.ValueKind != JsonValueKind.Object ||
             !TryGetProperty(payload, "printer", out var printerJson) || printerJson.ValueKind != JsonValueKind.Object)
@@ -217,6 +231,8 @@ public sealed class AgentPrinterCommandHandler(
             throw new InvalidDataException("Arquivo de impressao nao foi disponibilizado para download.");
 
         var printJobId = FirstNonBlank(GetText(payload, "printJobId"), GetText(job, "id"));
+        operationsStore.RecordPrintStartIdentity(commandId, credentials, printJobId,
+            GetText(payload, "agentPrinterId")?.Trim() ?? string.Empty);
         CachedPrintFile? cachedFile = null;
         var keepPinnedForMonitor = false;
         try
@@ -234,26 +250,55 @@ public sealed class AgentPrinterCommandHandler(
             var printProfile = TryGetProperty(job, "printProfile", out var profile) && profile.ValueKind == JsonValueKind.Object
                 ? profile.Clone()
                 : (JsonElement?)null;
+            var remoteFileName = printer.Protocol is "moonraker" or "octoprint"
+                ? "pf-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(printJobId + "\0" + commandId))).ToLowerInvariant() + ".gcode"
+                : name;
             var result = await printers.StartPrintAsync(credentials, printer, cachedFile?.LocalPath ?? string.Empty,
-                name, format, GetText(printFile, "hash"), GetText(job, "title"), GetText(job, "productName"),
+                remoteFileName, format, GetText(printFile, "hash"), GetText(job, "title"), GetText(job, "productName"),
                 printProfile, cancellationToken);
+            if (printer.Protocol == "octoprint" && result is HttpPrinterCommandResult { StartConfirmation: "unconfirmed" } octoStart &&
+                await WaitForOctoPrintStartAsync(credentials, printer, remoteFileName, cancellationToken))
+            {
+                result = octoStart with { Started = true, StartConfirmation = null };
+            }
             var startResult = JsonSerializer.SerializeToElement(result, JsonOptions);
-            keepPinnedForMonitor = !printer.Mock &&
-                (HasTrueProperty(startResult, "started") || HasTrueProperty(startResult, "background"));
-            if (keepPinnedForMonitor && printJobId.Length > 0)
+            var startUnconfirmed = GetText(startResult, "startConfirmation") == "unconfirmed";
+            var monitorStarted = !startUnconfirmed && (HasTrueProperty(startResult, "started") || HasTrueProperty(startResult, "background"));
+            keepPinnedForMonitor = !printer.Mock && (monitorStarted || startUnconfirmed);
+            if (monitorStarted && keepPinnedForMonitor && printJobId.Length > 0)
             {
                 var startedAt = DateTimeOffset.TryParse(GetText(payload, "startedAt"), out var parsedStartedAt)
                     ? parsedStartedAt.ToUniversalTime()
                     : DateTimeOffset.UtcNow;
-                var monitor = new AgentProductionJobMonitor(printJobId, commandId, printer, startedAt);
+                var monitor = new AgentProductionJobMonitor(printJobId, commandId, printer, startedAt,
+                    MoonrakerFileName: printer.Protocol == "moonraker" ? remoteFileName : null,
+                    OctoPrintFileName: printer.Protocol == "octoprint" ? remoteFileName : null);
                 try
                 {
                     operationsStore.QueueProductionJobMonitor(monitor);
+                }
+                catch (Exception error)
+                {
+                    _log?.Invoke($"Monitor do Production Job {printJobId} nao foi persistido; inicio permanece incerto e arquivo fixado: {error.GetType().Name}");
+                    return new
+                    {
+                        success = true,
+                        code = "PRINT_START_UNCONFIRMED",
+                        result = new
+                        {
+                            started = false,
+                            startConfirmation = "unconfirmed",
+                            error = "O comando de inicio foi enviado, mas o monitor local nao foi salvo. Confira a impressora antes de qualquer nova tentativa."
+                        }
+                    };
+                }
+                try
+                {
                     _onPrintJobStarted?.Invoke(credentials, monitor, cancellationToken);
                 }
-                catch (Exception error) when (error is not OperationCanceledException)
+                catch (Exception error)
                 {
-                    _log?.Invoke($"Monitor do Production Job {printJobId} nao iniciou; arquivo permanece fixado: {error.GetType().Name}");
+                    _log?.Invoke($"Monitor do Production Job {printJobId} foi persistido e aguarda retomada; arquivo permanece fixado: {error.GetType().Name}");
                 }
             }
             return new { success = true, result };
@@ -277,6 +322,42 @@ public sealed class AgentPrinterCommandHandler(
         BaudRate: printer.BaudRate,
         Serial: printer.Serial,
         Firmware: printer.Firmware);
+
+    private async Task<bool> WaitForOctoPrintStartAsync(AgentCredentials credentials, AgentPrinterDescriptor printer,
+        string expectedFileName, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_octoPrintStartConfirmationTimeout);
+        while (!timeout.IsCancellationRequested)
+        {
+            try
+            {
+                var result = await printers.GetStatusAsync(credentials, printer, timeout.Token);
+                if (result is HttpPrinterStatus { Protocol: "octoprint" } status &&
+                    string.Equals(status.File, expectedFileName, StringComparison.Ordinal) &&
+                    status.State.Trim().ToLowerInvariant() is "printing" or "starting" or "paused" or "pausing" or "resuming")
+                    return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                _log?.Invoke($"Aguardando estado OctoPrint correlacionado: {error.GetType().Name}");
+            }
+
+            try
+            {
+                await Task.Delay(_octoPrintStartConfirmationPollInterval, timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+        }
+        return false;
+    }
 
     private static bool HasTrueProperty(JsonElement element, string name) =>
         TryGetProperty(element, name, out var value) && value.ValueKind == JsonValueKind.True;

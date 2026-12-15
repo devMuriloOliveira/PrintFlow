@@ -46,7 +46,8 @@ public sealed class ProductionJobSlicingCommandHandler(
                 success = sliced.Success,
                 artifact = sliced.Artifact,
                 profile = sliced.Profile,
-                metrics = sliced.Metrics
+                metrics = sliced.Metrics,
+                plateIndex = sliced.PlateIndex
             };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -114,12 +115,29 @@ public sealed class ProductionJobSlicingCommandHandler(
         var jobId = GetRequiredText(job, "id");
         var descriptor = JsonSerializer.Deserialize<AgentPrintFileDescriptor>(printFile.GetRawText(), JsonOptions)
             ?? throw new InvalidDataException("Metadados do arquivo do Production Job invalidos.");
+        _ = ReadOptionalNumber(printer, "nozzleMm", "Cadastro da impressora");
         var printerMetadata = JsonSerializer.Deserialize<PrinterPinMetadata>(printer.GetRawText(), JsonOptions)
             ?? throw new InvalidDataException("Metadados da impressora invalidos.");
+        OrcaPrintRecipe? recipe = null;
+        _ = TryGetProperty(job, "printProfile", out var printProfile);
+        _ = TryGetProperty(job, "compatibility", out var compatibility);
+        if (printProfile.ValueKind == JsonValueKind.Object || compatibility.ValueKind == JsonValueKind.Object || !string.IsNullOrWhiteSpace(GetString(job, "filamentMaterial")))
+        {
+            recipe = new OrcaPrintRecipe(
+                printProfile.ValueKind == JsonValueKind.Object ? ReadOptionalNumber(printProfile, "layerHeightMm") : null,
+                printProfile.ValueKind == JsonValueKind.Object ? ReadOptionalNumber(printProfile, "infillPercent") : null,
+                printProfile.ValueKind == JsonValueKind.Object ? ReadOptionalNumber(printProfile, "nozzleTemperature") : null,
+                printProfile.ValueKind == JsonValueKind.Object ? ReadOptionalNumber(printProfile, "bedTemperature") : null,
+                printProfile.ValueKind == JsonValueKind.Object ? ReadOptionalBool(printProfile, "support") : null,
+                printProfile.ValueKind == JsonValueKind.Object ? ReadOptionalNumber(printProfile, "scalePercent") : null,
+                compatibility.ValueKind == JsonValueKind.Object ? ReadOptionalNumber(compatibility, "nozzleMm") : null,
+                GetString(job, "filamentMaterial"),
+                printProfile.ValueKind == JsonValueKind.Object ? ReadOptionalPlateIndex(printProfile) : null);
+        }
         if (string.IsNullOrWhiteSpace(printerMetadata.Serial) && GetString(printer, "serialNumber") is { Length: > 0 } serialNumber)
             printerMetadata = printerMetadata with { Serial = serialNumber };
 
-        return new ProductionJobSlicingRequest(jobId, descriptor, printerMetadata);
+        return new ProductionJobSlicingRequest(jobId, descriptor, printerMetadata, recipe);
     }
 
     private static string GetRequiredText(JsonElement element, string propertyName)
@@ -139,6 +157,33 @@ public sealed class ProductionJobSlicingCommandHandler(
             JsonValueKind.Number => value.GetRawText(),
             _ => null
         };
+    }
+
+    private static double? ReadOptionalNumber(JsonElement element, string propertyName, string source = "Receita do produto")
+    {
+        if (!TryGetProperty(element, propertyName, out var value) || value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetDouble(out var number) || !double.IsFinite(number))
+            throw new InvalidDataException($"{source} contem valor numerico invalido em {propertyName}.");
+        return number;
+    }
+
+    private static bool? ReadOptionalBool(JsonElement element, string propertyName)
+    {
+        if (!TryGetProperty(element, propertyName, out var value) || value.ValueKind == JsonValueKind.Null) return null;
+        return value.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => throw new InvalidDataException($"Receita do produto contem valor booleano invalido em {propertyName}.")
+        };
+    }
+
+    private static int? ReadOptionalPlateIndex(JsonElement element)
+    {
+        if (!TryGetProperty(element, "plateIndex", out var value) || value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out var index) || index < 1)
+            throw new InvalidDataException("Receita do produto contem plateIndex invalido; escolha uma placa inteira a partir de 1.");
+        return index;
     }
 
     private static bool TryGetProperty(JsonElement element, string propertyName, out JsonElement value)

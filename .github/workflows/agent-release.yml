@@ -25,6 +25,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.FILA_AGENT_RELEASE_TAG }}
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -40,6 +43,7 @@ jobs:
         shell: cmd
         run: |
           dotnet build Agent\windows-release-tool\FilaAgent.ReleaseTool.csproj --configuration Release || exit /b 1
+          dotnet Agent\windows-release-tool\bin\Release\net8.0\FilaAgent.ReleaseTool.dll verify-release-source || exit /b 1
           dotnet Agent\windows-release-tool\bin\Release\net8.0\FilaAgent.ReleaseTool.dll validate-release --tag %FILA_AGENT_RELEASE_TAG% --minimum-supported-version %FILA_AGENT_MINIMUM_SUPPORTED_VERSION% || exit /b 1
 
       - name: Install production dependencies
@@ -78,8 +82,12 @@ jobs:
         run: |
           node scripts\prepare-agent-upgrade-baseline.mjs || exit /b 1
 
-      - name: Exercise signed upgrade from the installed Setup
-        if: steps.upgrade-baseline.outputs.available == 'true'
+      - name: Require published baseline before release
+        working-directory: Agent
+        shell: cmd
+        run: if not "${{ steps.upgrade-baseline.outputs.available }}"=="true" exit /b 1
+
+      - name: Exercise installed baseline upgrade and rollback
         working-directory: Agent
         shell: cmd
         run: >-
@@ -89,6 +97,25 @@ jobs:
           dist\upgrade-baseline\Fila-Agent-Setup.exe
           dist\upgrade-baseline\Fila-Agent-Windows.zip
           ${{ steps.upgrade-baseline.outputs.version }}
+
+      - name: Build synthetic signed maintenance baseline from candidate source
+        working-directory: Agent
+        shell: cmd
+        env:
+          FILA_AGENT_DEV_CERT_PFX_BASE64: ${{ secrets.FILA_AGENT_DEV_CERT_PFX_BASE64 || secrets.PRINTFLOW_AGENT_DEV_CERT_PFX_BASE64 }}
+          FILA_AGENT_DEV_CERT_PASSWORD: ${{ secrets.FILA_AGENT_DEV_CERT_PASSWORD || secrets.PRINTFLOW_AGENT_DEV_CERT_PASSWORD }}
+        run: node scripts\prepare-agent-signed-update-fixture.mjs || exit /b 1
+
+      - name: Exercise signed automatic update from synthetic maintenance baseline
+        working-directory: Agent
+        shell: cmd
+        run: >-
+          node test\windows-native-install-e2e.mjs
+          dist\Fila-Agent-Setup.exe
+          dist\Fila-Agent-Windows.zip
+          dist\signed-update-fixture\Fila-Agent-Test-Setup.exe
+          dist\signed-update-fixture\Fila-Agent-Test-Signed-Baseline.zip
+          0.1.36
           dist
 
       - name: Publish Early Access release

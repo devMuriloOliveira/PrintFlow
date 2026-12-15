@@ -35,9 +35,59 @@ if (args.Length > 0 && args[0].Equals("--orca-store-discovery-smoke", StringComp
     Console.WriteLine($"Unvalidated Store package version: {unsupportedVersion ?? "none"}");
     return 0;
 }
+if (args.Length > 1 && args[0].Equals("--orca-preset-inheritance-live", StringComparison.OrdinalIgnoreCase))
+{
+    await OrcaPresetInheritanceChecks.RunLiveAsync(Check, Path.GetFullPath(args[1]));
+    return 0;
+}
+if (args.Length > 1 && args[0].Equals("--orca-plate-temperature-live", StringComparison.OrdinalIgnoreCase))
+{
+    await RunOrcaPlateTemperatureLiveAsync(Path.GetFullPath(args[1]), args.Length > 2 ? args[2] : "2.4.2", Check);
+    return 0;
+}
+if (args.Length > 2 && args[0].Equals("--orca-native-plate-live", StringComparison.OrdinalIgnoreCase))
+{
+    await OrcaNativePlateLiveChecks.RunAsync(Check, Path.GetFullPath(args[1]), Path.GetFullPath(args[2]));
+    return 0;
+}
+if (args.Contains("--maintenance-health-check", StringComparer.OrdinalIgnoreCase))
+{
+    await AgentMaintenanceHealthChecks.RunAsync(Check);
+    return 0;
+}
+if (args.Contains("--reconciliation-heartbeat-check", StringComparer.OrdinalIgnoreCase))
+{
+    await AgentReconciliationHeartbeatChecks.RunAsync(Check);
+    return 0;
+}
+if (args.Contains("--monitor-persistence-checks", StringComparer.OrdinalIgnoreCase))
+{
+    await AgentMonitorPersistenceChecks.RunAsync(Check);
+    return 0;
+}
+if (args.Contains("--print-start-reconciliation-check", StringComparer.OrdinalIgnoreCase))
+{
+    AgentPrintStartReconciliationChecks.Run(Check);
+    return 0;
+}
+if (args.Contains("--print-start-dispatch-check", StringComparer.OrdinalIgnoreCase))
+{
+    await AgentPrintStartDispatchChecks.RunAsync(Check);
+    return 0;
+}
+if (args.Contains("--marlin-reconciliation-check", StringComparer.OrdinalIgnoreCase))
+{
+    await AgentMarlinReconciliationChecks.RunAsync(Check);
+    return 0;
+}
 if (args.Contains("--bambu-ftps-only", StringComparer.OrdinalIgnoreCase))
 {
     await BambuRuntimeIntegrationChecks.RunFtpsAsync(Check);
+    return 0;
+}
+if (args.Contains("--bambu-subscription-contract", StringComparer.OrdinalIgnoreCase))
+{
+    await BambuRuntimeIntegrationChecks.RunSubscriptionChecksAsync(Check);
     return 0;
 }
 if (args.Contains("--bambu-mqtt-local", StringComparer.OrdinalIgnoreCase))
@@ -46,7 +96,21 @@ if (args.Contains("--bambu-mqtt-local", StringComparer.OrdinalIgnoreCase))
     return 0;
 }
 
+await AgentMaintenanceHealthChecks.RunAsync(Check);
+await AgentReconciliationHeartbeatChecks.RunAsync(Check);
+await AgentMonitorPersistenceChecks.RunAsync(Check);
+AgentPrintStartReconciliationChecks.Run(Check);
+await AgentPrintStartDispatchChecks.RunAsync(Check);
+await AgentMarlinReconciliationChecks.RunAsync(Check);
+await OrcaFilamentMetricsChecks.RunAsync(Check);
+await BambuRuntimeIntegrationChecks.RunSubscriptionChecksAsync(Check);
 BambuCertificateValidationChecks.Run(Check);
+await OrcaPresetInheritanceChecks.RunAsync(Check);
+
+Check(!new AgentApiException(HttpStatusCode.NotFound, "API do Agent respondeu 404.").HasInvalidCredentials,
+    "404 generico nao revoga o pareamento");
+Check(new AgentApiException(HttpStatusCode.Unauthorized, "Agent invalido").HasInvalidCredentials,
+    "401 de credencial invalida continua exigindo novo pareamento");
 
 var logTestRoot = Path.Combine(Path.GetTempPath(), "fila-log-contract-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(logTestRoot);
@@ -373,7 +437,7 @@ try
     using var diagnosticsResponse = await http.SendAsync(diagnosticsRequest);
     var diagnosticsBody = await diagnosticsResponse.Content.ReadAsStringAsync();
     using var diagnosticsJson = JsonDocument.Parse(diagnosticsBody);
-    Check(diagnosticsResponse.StatusCode == HttpStatusCode.OK && diagnosticsJson.RootElement.GetProperty("agent").GetProperty("version").GetString() == "0.1.37" &&
+    Check(diagnosticsResponse.StatusCode == HttpStatusCode.OK && diagnosticsJson.RootElement.GetProperty("agent").GetProperty("version").GetString() == "0.1.38" &&
         diagnosticsJson.RootElement.GetProperty("network").GetProperty("interfaces").ValueKind == JsonValueKind.Array,
         "diagnostico C# autenticado retorna contrato de agente e interfaces locais redigidas");
     Check(!diagnosticsBody.Contains("LAN-SECRET-1122", StringComparison.Ordinal) && !diagnosticsBody.Contains("printer-password", StringComparison.Ordinal) &&
@@ -411,7 +475,7 @@ try
     var databasePath = Path.Combine(tempRoot, "agent-operations.sqlite");
     using (var operations = new AgentLocalOperationsStore(databasePath))
     {
-        Check(operations.SchemaVersion == 8, "SQLite novo usa o schema de operacoes atual v8");
+        Check(operations.SchemaVersion == AgentLocalOperationsStore.CurrentSchemaVersion, "SQLite novo usa o schema de operacoes atual");
         Check(operations.Begin(new AgentCommand("command-1", "printer_status")).Status == "new", "comando novo e marcado processing uma unica vez");
         Check(operations.Begin(new AgentCommand("command-1", "printer_status")).Status == "processing", "comando em andamento nao pode ser executado novamente");
         operations.RecordResult("command-1", new { success = true, connected = true });
@@ -458,12 +522,20 @@ try
         Check(operations.GetDeadLetterProductionMetricCount() == 0, "metricas removidas somente apos confirmacao explicita");
 
         operations.Begin(new AgentCommand("command-interrupted", "start_print"));
+        operations.Begin(new AgentCommand("status-interrupted", "printer_status"));
     }
     using (var recovered = new AgentLocalOperationsStore(databasePath))
     {
-        Check(recovered.RecoverInterruptedCommands() == 1, "comando interrompido no reinicio e concluido sem repetir execucao");
+        Check(recovered.RecoverInterruptedCommands() == 2, "comandos interrompidos no reinicio sao concluidos sem repetir execucao");
         var result = recovered.Begin(new AgentCommand("command-interrupted", "start_print"));
-        Check(result.Status == "completed" && result.Result?.GetProperty("code").GetString() == "agent_restarted", "recovery da impressao permanece idempotente no reinicio");
+        Check(result.Status == "completed" && result.Result?.GetProperty("success").ValueKind == JsonValueKind.True &&
+            result.Result?.GetProperty("code").GetString() == "PRINT_START_UNCONFIRMED" &&
+            result.Result?.GetProperty("result").GetProperty("startConfirmation").GetString() == "unconfirmed",
+            "recovery da impressao persiste inicio incerto sem repetir execucao");
+        var statusResult = recovered.Begin(new AgentCommand("status-interrupted", "printer_status"));
+        Check(statusResult.Status == "completed" && statusResult.Result?.GetProperty("code").GetString() == "agent_restarted" &&
+            statusResult.Result?.GetProperty("success").ValueKind == JsonValueKind.False,
+            "recovery de comandos sem impressao preserva falha agent_restarted");
     }
 
     var metricOutboxRoot = Path.Combine(tempRoot, "metric-outbox");
@@ -481,7 +553,7 @@ try
         var metricCredentials = new AgentCredentials { AgentId = "agent-metric", AgentSecret = "secret-metric" };
         var metricOutbox = new ProductionMetricOutboxService(metricCloud, metricStore, maxAttempts: 3,
             random: () => 0.5, utcNow: () => metricNow);
-        metricStore.QueueProductionMetric("print job/metric-42", new { status = "completed", idempotencyKey = "agent-metric-complete" });
+        metricStore.QueueProductionMetric("print job/metric-42", new { status = "completed", commandId = "123456789012345678", idempotencyKey = "agent-metric-complete" });
         Check(await metricOutbox.FlushAsync(metricCredentials) == 0 &&
             metricStore.ListPendingProductionMetrics(asOf: metricNow.AddSeconds(6)).Single().Attempts == 1 &&
             metricStore.ListPendingProductionMetrics(asOf: metricNow.AddSeconds(6)).Single().NextRetryAt is not null,
@@ -491,13 +563,16 @@ try
             metricRequest.Uri.AbsolutePath == "/api/agents/print-jobs/print%20job%2Fmetric-42/metrics" &&
             metricRequest.GetHeader("x-agent-id") == metricCredentials.AgentId &&
             metricRequest.GetHeader("x-agent-secret") == metricCredentials.AgentSecret &&
-            metricRequest.Body.Contains("agent-metric-complete", StringComparison.Ordinal),
+            metricRequest.Body.Contains("agent-metric-complete", StringComparison.Ordinal) &&
+            metricRequest.Body.Contains("\"commandId\":\"123456789012345678\"", StringComparison.Ordinal),
             "API C# de metricas preserva rota codificada, autenticacao e payload atual");
         metricNow = metricNow.AddSeconds(6);
         metricResponseStatus = HttpStatusCode.OK;
         metricResponseBody = "{\"ok\":true}";
         Check(await metricOutbox.FlushAsync(metricCredentials) == 1 && metricStore.ListPendingProductionMetrics().Count == 0,
             "outbox C# entrega metrica apos a API voltar e remove somente apos sucesso");
+        Check(metricApiHandler.Requests.Last().Body.Contains("\"commandId\":\"123456789012345678\"", StringComparison.Ordinal),
+            "outbox preserva identificador textual do comando no reenvio da metrica");
 
         metricStore.QueueProductionMetric("print-job-permanent", new { status = "failed", idempotencyKey = "agent-metric-permanent" });
         metricResponseStatus = HttpStatusCode.BadRequest;
@@ -561,8 +636,51 @@ try
     using (var migrated = new AgentLocalOperationsStore(legacyDatabasePath))
     {
         var legacyCommand = migrated.Begin(new AgentCommand("legacy-command", "printer_status"));
-        Check(migrated.SchemaVersion == 8 && legacyCommand.Status == "completed" && legacyCommand.Result?.GetProperty("success").GetBoolean() == true, "migracao do banco legado preserva comando e resultado");
+        Check(migrated.SchemaVersion == AgentLocalOperationsStore.CurrentSchemaVersion && legacyCommand.Status == "completed" && legacyCommand.Result?.GetProperty("success").GetBoolean() == true, "migracao do banco legado preserva comando e resultado");
     }
+
+    var v8MonitorPath = Path.Combine(tempRoot, "v8-monitor.sqlite");
+    using (var v8Database = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = v8MonitorPath }.ToString()))
+    {
+        v8Database.Open();
+        using var seed = v8Database.CreateCommand();
+        seed.CommandText = "CREATE TABLE production_job_monitors(print_job_id TEXT PRIMARY KEY,command_id TEXT NOT NULL,printer_json TEXT NOT NULL,started_at TEXT NOT NULL,created_at TEXT NOT NULL); INSERT INTO production_job_monitors VALUES('legacy-moon','legacy-command',$printer,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'); PRAGMA user_version=8;";
+        seed.Parameters.AddWithValue("$printer", JsonSerializer.Serialize(new AgentPrinterDescriptor("moonraker", "network", Ip: "192.168.2.71")));
+        seed.ExecuteNonQuery();
+    }
+    using (var migrated = new AgentLocalOperationsStore(v8MonitorPath))
+    {
+        var legacyMonitor = migrated.ListPendingProductionJobMonitors().Single();
+        Check(migrated.SchemaVersion == AgentLocalOperationsStore.CurrentSchemaVersion && legacyMonitor.PrintJobId == "legacy-moon" && legacyMonitor.MoonrakerFileName is null &&
+            legacyMonitor.MoonrakerHistoryJobId is null && legacyMonitor.OctoPrintFileName is null,
+            "migracao SQLite v8 preserva monitor legado sem inventar identidade de arquivo");
+    }
+
+    var v9MonitorPath = Path.Combine(tempRoot, "v9-monitor.sqlite");
+    using (var v9Database = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = v9MonitorPath }.ToString()))
+    {
+        v9Database.Open();
+        using var seed = v9Database.CreateCommand();
+        seed.CommandText = "CREATE TABLE production_job_monitors(print_job_id TEXT PRIMARY KEY,command_id TEXT NOT NULL,printer_json TEXT NOT NULL,started_at TEXT NOT NULL,created_at TEXT NOT NULL,moonraker_file_name TEXT,moonraker_history_job_id TEXT); INSERT INTO production_job_monitors VALUES('legacy-moon-v9','legacy-command',$printer,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','attempt.gcode','history-42'); PRAGMA user_version=9;";
+        seed.Parameters.AddWithValue("$printer", JsonSerializer.Serialize(new AgentPrinterDescriptor("moonraker", "network", Ip: "192.168.2.73")));
+        seed.ExecuteNonQuery();
+    }
+    using (var migrated = new AgentLocalOperationsStore(v9MonitorPath))
+    {
+        var legacyMonitor = migrated.ListPendingProductionJobMonitors().Single();
+        Check(migrated.SchemaVersion == AgentLocalOperationsStore.CurrentSchemaVersion && legacyMonitor.MoonrakerFileName == "attempt.gcode" &&
+            legacyMonitor.MoonrakerHistoryJobId == "history-42" && legacyMonitor.OctoPrintFileName is null,
+            "migracao SQLite v9 preserva monitor Moonraker e adiciona identidade OctoPrint vazia");
+    }
+
+    var octoMonitorPath = Path.Combine(tempRoot, "octoprint-monitor.sqlite");
+    using (var octoStore = new AgentLocalOperationsStore(octoMonitorPath))
+        octoStore.QueueProductionJobMonitor(new AgentProductionJobMonitor("octo-persisted", "octo-command",
+            new AgentPrinterDescriptor("octoprint", "network", Ip: "192.168.2.72"), DateTimeOffset.UtcNow,
+            OctoPrintFileName: "pf-attempt.gcode"));
+    using (var reopenedOctoStore = new AgentLocalOperationsStore(octoMonitorPath))
+        Check(reopenedOctoStore.ListPendingProductionJobMonitors().Single().OctoPrintFileName == "pf-attempt.gcode",
+            "SQLite persiste identidade OctoPrint para retomar monitor apos reinicio");
 
     var executablePath = Path.Combine(tempRoot, "OrcaSlicer", "orca-slicer.exe");
     Directory.CreateDirectory(Path.GetDirectoryName(executablePath)!);
@@ -609,6 +727,10 @@ try
     var officialA1MiniProfile = OrcaSlicerService.ResolveOfficialProfile("Bambu Lab", "Bambu Lab A1-mini", executablePath);
     Check(officialA1MiniProfile.Id == "bambu-a1-mini-pla-basic" && Path.GetFileName(officialA1MiniProfile.SettingsPaths[0]) == "Bambu Lab A1 mini 0.4 nozzle.json",
         "normaliza fabricante duplicado e A1-mini para o perfil oficial A1 mini");
+    var officialP1S06Profile = OrcaSlicerService.ResolveOfficialProfile("Bambu Lab", "P1S", executablePath, nozzle: "0.6");
+    Check(officialP1S06Profile.Id == "bambu-p1s-pla-basic-nozzle-0.6mm" &&
+        Path.GetFileName(officialP1S06Profile.SettingsPaths[0]) == "Bambu Lab P1S 0.6 nozzle.json",
+        "resolver escolhe variante de maquina Orca pelo bico informado");
     var unsupportedModelRejected = false;
     try { OrcaSlicerService.ResolveOfficialProfile("Bambu Lab", "H2D", executablePath); }
     catch (InvalidOperationException) { unsupportedModelRejected = true; }
@@ -619,13 +741,86 @@ try
     foreach (var path in officialProfile.SettingsPaths.Concat(officialProfile.FilamentPaths))
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        await File.WriteAllTextAsync(path, "profile fixture");
+        var category = Path.GetFileName(Path.GetDirectoryName(path));
+        var presetName = Path.GetFileNameWithoutExtension(path);
+        var preset = category == "machine"
+            ? (object)new { type = category, name = presetName, nozzle_diameter = new[] { "0.4" }, printer_variant = "0.4" }
+            : new { type = category, name = presetName };
+        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(preset));
     }
+    var p1s06Machine = Path.Combine(Path.GetDirectoryName(executablePath)!, "resources", "profiles", "BBL", "machine", "Bambu Lab P1S 0.6 nozzle.json");
+    var p1s06Process = Path.Combine(Path.GetDirectoryName(executablePath)!, "resources", "profiles", "BBL", "process", "0.30mm Standard @BBL P1S 0.6 nozzle.json");
+    var p1s06Filament = Path.Combine(Path.GetDirectoryName(executablePath)!, "resources", "profiles", "BBL", "filament", "Bambu PLA Basic @BBL P1S.json");
+    await File.WriteAllTextAsync(p1s06Machine, """
+        {"type":"machine","name":"Bambu Lab P1S 0.6 nozzle","nozzle_diameter":["0.6"],"printer_variant":"0.6",
+         "default_print_profile":"0.30mm Standard @BBL P1S 0.6 nozzle","default_filament_profile":["Bambu PLA Basic @BBL P1S"]}
+        """);
+    await File.WriteAllTextAsync(p1s06Process, """
+        {"type":"process","name":"0.30mm Standard @BBL P1S 0.6 nozzle","layer_height":"0.3"}
+        """);
+    await File.WriteAllTextAsync(p1s06Filament, """
+        {"type":"filament","name":"Bambu PLA Basic @BBL P1S","filament_flow_ratio":["0.98"]}
+        """);
     var outputPath = Path.Combine(tempRoot, "slice", "print-job.gcode");
     var orcaRunner = new FakeOrcaProcessRunner(writeOutput: true);
     var orca = new OrcaSlicerService(orcaRunner);
     var orcaArgs = OrcaSlicerService.BuildArguments(inputPath, outputPath, officialProfile);
     Check(orcaArgs.Contains("--slice") && orcaArgs.Contains("--load-settings") && orcaArgs.Contains("--load-filaments") && orcaArgs.Contains("--outputdir"), "argumentos Orca mantem o contrato CLI sem shell");
+    Check(orcaArgs[Array.IndexOf(orcaArgs.ToArray(), "--slice") + 1] == "0", "Orca sem placa explicita solicita todas e exige saida nao ambigua");
+    var geometryRecipe = new OrcaPrintRecipe(0.16543, 20, null, null, false, 100, 0.4, "PLA");
+    var plateArgs = OrcaSlicerService.BuildArguments(inputPath, outputPath, officialProfile, recipe: geometryRecipe with { PlateIndex = 2 });
+    Check(plateArgs[Array.IndexOf(plateArgs.ToArray(), "--slice") + 1] == "2", "Orca encaminha placa explicita 1-based sem alterar a selecao");
+    var invalidPlateRejected = false;
+    try { _ = OrcaSlicerService.BuildArguments(inputPath, outputPath, officialProfile, recipe: geometryRecipe with { PlateIndex = 0 }); }
+    catch (InvalidDataException) { invalidPlateRejected = true; }
+    Check(invalidPlateRejected, "Orca bloqueia placa zero explicita em vez de fatias todas por engano");
+    var recipeArgs = OrcaSlicerService.BuildArguments(inputPath, outputPath, officialProfile, recipe: geometryRecipe);
+    var bedTemperatureOptions = new[] { "--cool-plate-temp", "--textured-cool-plate-temp", "--eng-plate-temp", "--hot-plate-temp", "--textured-plate-temp", "--supertack-plate-temp" };
+    var temperatureArgs = OrcaSlicerService.BuildArguments(inputPath, outputPath, officialProfile,
+        recipe: geometryRecipe with { NozzleTemperature = 215, BedTemperature = 65 });
+    Check(new[] { "--nozzle-temperature", "--nozzle-temperature-initial-layer" }.All(option =>
+        temperatureArgs.Contains(option) && temperatureArgs[Array.IndexOf(temperatureArgs.ToArray(), option) + 1] == "215") &&
+        bedTemperatureOptions.SelectMany(option => new[] { option, option + "-initial-layer" }).All(option =>
+            temperatureArgs.Contains(option) && temperatureArgs[Array.IndexOf(temperatureArgs.ToArray(), option) + 1] == "65"),
+        "Orca CLI aplica temperaturas da receita na primeira e demais camadas em todos os tipos de mesa");
+    Check(!recipeArgs.Any(argument => argument.StartsWith("--nozzle-temperature", StringComparison.Ordinal) || argument.Contains("-plate-temp", StringComparison.Ordinal)),
+        "Orca CLI preserva temperaturas dos presets quando receita nao declara temperaturas");
+    var zeroTemperatureArgs = OrcaSlicerService.BuildArguments(inputPath, outputPath, officialProfile,
+        recipe: geometryRecipe with { NozzleTemperature = 0, BedTemperature = 0 });
+    Check(zeroTemperatureArgs.Contains("--nozzle-temperature") && zeroTemperatureArgs[Array.IndexOf(zeroTemperatureArgs.ToArray(), "--nozzle-temperature") + 1] == "0" &&
+        bedTemperatureOptions.All(option => zeroTemperatureArgs.Contains(option) && zeroTemperatureArgs[Array.IndexOf(zeroTemperatureArgs.ToArray(), option) + 1] == "0"),
+        "Orca CLI preserva zero explicito de temperatura sem confundir com campo ausente");
+    foreach (var invalidTemperature in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity, -1, 65.5, 1501 })
+    {
+        var invalidTemperatureRejected = false;
+        try { _ = OrcaSlicerService.BuildArguments(inputPath, outputPath, officialProfile, recipe: geometryRecipe with { NozzleTemperature = invalidTemperature }); }
+        catch (InvalidDataException) { invalidTemperatureRejected = true; }
+        Check(invalidTemperatureRejected, "Orca CLI rejeita temperatura de bico nao inteira, nao finita ou fora do dominio Orca");
+    }
+    foreach (var invalidTemperature in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity, -1, 60.5, 121 })
+    {
+        var invalidTemperatureRejected = false;
+        try { _ = OrcaSlicerService.BuildArguments(inputPath, outputPath, officialProfile, recipe: geometryRecipe with { BedTemperature = invalidTemperature }); }
+        catch (InvalidDataException) { invalidTemperatureRejected = true; }
+        Check(invalidTemperatureRejected, "Orca CLI rejeita temperatura de mesa fora da intersecao inteira dos seis tipos de mesa");
+    }
+    var upperTemperatureArgs = OrcaSlicerService.BuildArguments(inputPath, outputPath, officialProfile,
+        recipe: geometryRecipe with { NozzleTemperature = 1500, BedTemperature = 120 });
+    Check(upperTemperatureArgs.Contains("1500") && upperTemperatureArgs.Contains("120"), "Orca CLI aceita extremos do dominio de configuracao sem afirmar limites fisicos");
+    Check(recipeArgs.Contains("--layer-height") && recipeArgs[Array.IndexOf(recipeArgs.ToArray(), "--layer-height") + 1] == "0.16543" &&
+        recipeArgs.Contains("--sparse-infill-density") && recipeArgs[Array.IndexOf(recipeArgs.ToArray(), "--sparse-infill-density") + 1] == "20" &&
+        recipeArgs.Contains("--enable-support=0"),
+        "Orca CLI aplica camada, infill e suporte explicitos da receita em 3MF geometrico");
+    var explicitZeroAndSupportArgs = OrcaSlicerService.BuildArguments(inputPath, outputPath, officialProfile,
+        recipe: geometryRecipe with { LayerHeightMm = null, InfillPercent = 0, Support = true });
+    Check(explicitZeroAndSupportArgs.Contains("--sparse-infill-density") &&
+        explicitZeroAndSupportArgs[Array.IndexOf(explicitZeroAndSupportArgs.ToArray(), "--sparse-infill-density") + 1] == "0" &&
+        explicitZeroAndSupportArgs.Contains("--enable-support=1") && !explicitZeroAndSupportArgs.Contains("--layer-height"),
+        "Orca CLI preserva infill zero, suporte ligado e campos de receita ausentes");
+    var unsafeScaleBlocked = false;
+    try { _ = OrcaSlicerService.BuildArguments(inputPath, outputPath, officialProfile, recipe: geometryRecipe with { ScalePercent = 125 }); }
+    catch (InvalidDataException error) when (error.Message.Contains("validacao do volume", StringComparison.Ordinal)) { unsafeScaleBlocked = true; }
+    Check(unsafeScaleBlocked, "Orca bloqueia escala nao neutra ate validar o volume transformado na impressora");
     var bambuOrcaArgs = OrcaSlicerService.BuildArguments(inputPath, Path.Combine(tempRoot, "bambu.gcode.3mf"), officialProfile, exportGcode3mf: true);
     Check(bambuOrcaArgs.Contains("--export-3mf") && bambuOrcaArgs.Contains("bambu.gcode.3mf") && bambuOrcaArgs.Contains("--min-save") &&
         bambuOrcaArgs[Array.IndexOf(bambuOrcaArgs.ToArray(), "--outputdir") + 1] == Path.GetFullPath(tempRoot),
@@ -656,6 +851,67 @@ try
                 : "Orca C# rejeita motor novo em G-code simples antes do upload");
     }
 
+    var multiPlateOutput = Path.Combine(tempRoot, "slice-multiple-plates", "multiple.gcode.3mf");
+    var multiplePlateRunner = new FakeOrcaProcessRunner(writeOutput: true, multiplePlates: true);
+    var multiplePlateRejected = false;
+    try
+    {
+        await new OrcaSlicerService(multiplePlateRunner).SliceAsync(executablePath, inputPath, multiPlateOutput,
+            officialProfile, exportGcode3mf: true);
+    }
+    catch (InvalidDataException error) when (error.Message.Contains("múltiplas placas", StringComparison.OrdinalIgnoreCase))
+    {
+        multiplePlateRejected = true;
+    }
+    Check(multiplePlateRejected && multiplePlateRunner.InvocationCount == 1,
+        "Orca C# bloqueia artefato com varias placas antes de enviar metricas ambiguas");
+
+    var nonFirstPlateRunner = new FakeOrcaProcessRunner(writeOutput: true, plateEntryName: "Metadata/plate_2.gcode");
+    var nonFirstArtifact = await new OrcaSlicerService(nonFirstPlateRunner).SliceAsync(executablePath, inputPath,
+        Path.Combine(tempRoot, "slice-non-first-plate", "plate-2.gcode.3mf"), officialProfile, exportGcode3mf: true);
+    Check(nonFirstArtifact.PlateIndex == 2 && nonFirstPlateRunner.InvocationCount == 1,
+        "Orca C# infere placa 2 quando ela e a unica entrada disponivel");
+    var explicitPlateRunner = new FakeOrcaProcessRunner(writeOutput: true, multiplePlates: true);
+    var explicitPlateArtifact = await new OrcaSlicerService(explicitPlateRunner).SliceAsync(executablePath, inputPath,
+        Path.Combine(tempRoot, "slice-explicit-plate", "selected.gcode.3mf"), officialProfile, exportGcode3mf: true,
+        recipe: geometryRecipe with { PlateIndex = 2 });
+    var selectedMetrics = await OrcaGcodeMetricsReader.ReadAsync(explicitPlateArtifact.OutputPath, plateIndex: explicitPlateArtifact.PlateIndex);
+    Check(explicitPlateArtifact.PlateIndex == 2 && selectedMetrics.EstimatedPrintSeconds == 120 && selectedMetrics.EstimatedFilamentGrams == 9.5,
+        "Orca seleciona placa 2 explicita e le metricas dessa entrada em vez da primeira");
+    var missingPlateRejected = false;
+    try
+    {
+        await new OrcaSlicerService(new FakeOrcaProcessRunner(writeOutput: true)).SliceAsync(executablePath, inputPath,
+            Path.Combine(tempRoot, "slice-missing-plate", "missing.gcode.3mf"), officialProfile, exportGcode3mf: true,
+            recipe: geometryRecipe with { PlateIndex = 2 });
+    }
+    catch (InvalidDataException error) when (error.Message.Contains("placa 2 selecionada", StringComparison.Ordinal)) { missingPlateRejected = true; }
+    Check(missingPlateRejected, "Orca bloqueia placa selecionada ausente mesmo com outra entrada valida");
+    var wrongSelectedEngineRejected = false;
+    try
+    {
+        await new OrcaSlicerService(new FakeOrcaProcessRunner(writeOutput: true, multiplePlates: true, secondEngineVersion: "2.5.0"))
+            .SliceAsync(executablePath, inputPath, Path.Combine(tempRoot, "slice-selected-engine", "selected.gcode.3mf"), officialProfile,
+                exportGcode3mf: true, recipe: geometryRecipe with { PlateIndex = 2 });
+    }
+    catch (InvalidDataException error) when (error.Message.Contains("exige o motor validado", StringComparison.Ordinal)) { wrongSelectedEngineRejected = true; }
+    Check(wrongSelectedEngineRejected, "Orca valida motor da placa selecionada mesmo quando placa 1 tem motor permitido");
+    var ambiguousMetricsRejected = false;
+    try { await OrcaGcodeMetricsReader.ReadAsync(explicitPlateArtifact.OutputPath); }
+    catch (InvalidDataException error) when (error.Message.Contains("múltiplas placas", StringComparison.Ordinal)) { ambiguousMetricsRejected = true; }
+    Check(ambiguousMetricsRejected, "leitor de metricas tambem exige escolha em pacote com varias placas");
+    var multiplePlainRejected = false;
+    try
+    {
+        await new OrcaSlicerService(new FakeOrcaProcessRunner(writeOutput: true, multiplePlates: true)).SliceAsync(executablePath, inputPath,
+            Path.Combine(tempRoot, "slice-multiple-plain", "multiple.gcode"), officialProfile);
+    }
+    catch (InvalidDataException error) when (error.Message.Contains("múltiplas placas", StringComparison.Ordinal)) { multiplePlainRejected = true; }
+    Check(multiplePlainRejected, "Orca nao atribui placa 1 legada quando processo gera varios G-codes simples");
+    var explicitPlainArtifact = await new OrcaSlicerService(new FakeOrcaProcessRunner(writeOutput: true)).SliceAsync(executablePath, inputPath,
+        Path.Combine(tempRoot, "slice-explicit-plain", "selected.gcode"), officialProfile, recipe: geometryRecipe with { PlateIndex = 2 });
+    Check(explicitPlainArtifact.PlateIndex == 2, "G-code simples preserva placa explicita selecionada no CLI");
+
     var binaryStlPath = Path.Combine(tempRoot, "model-binary.stl");
     var binaryStl = new byte[134];
     BinaryPrimitives.WriteUInt32LittleEndian(binaryStl.AsSpan(80, 4), 1);
@@ -685,6 +941,287 @@ try
     var threeMfAnalysis = await OrcaModelAnalyzer.AnalyzeAsync(threeMfPath);
     Check(threeMfAnalysis.Format == "3mf" && threeMfAnalysis.Encoding == "zip" && threeMfAnalysis.Entries == 2 && threeMfAnalysis.TriangleCount == 1 && threeMfAnalysis.Bounds.Size.SequenceEqual([4d, 6d, 0d]), "analise C# abre o pacote 3MF e extrai geometria e quantidade de entradas");
 
+    var configuredThreeMfPath = Path.Combine(tempRoot, "model-configured.3mf");
+    await using (var configuredFile = File.Create(configuredThreeMfPath))
+    using (var configuredArchive = new ZipArchive(configuredFile, ZipArchiveMode.Create))
+    {
+        var projectSettings = configuredArchive.CreateEntry("Metadata/project_settings.config");
+        await using (var entry = projectSettings.Open())
+            await entry.WriteAsync(Encoding.UTF8.GetBytes("{\"printer_model\":\"Bambu Lab A1 mini\",\"layer_height\":0.2,\"sparse_infill_density\":\"15%\",\"enable_support\":\"0\",\"nozzle_temperature\":[205],\"nozzle_temperature_initial_layer\":[205],\"curr_bed_type\":\"Textured PEI Plate\",\"textured_plate_temp\":[60],\"textured_plate_temp_initial_layer\":[60],\"nozzle_diameter\":[0.4],\"filament_type\":[\"PLA Basic\"]}"));
+        var modelSettings = configuredArchive.CreateEntry("Metadata/model_settings.config");
+        await using (var entry = modelSettings.Open())
+            await entry.WriteAsync(Encoding.UTF8.GetBytes("<config><object id=\"1\"><metadata key=\"layer_height\" value=\"0.2\"/></object><part id=\"1\"><metadata key=\"sparse_infill_density\" value=\"15%\"/></part><plate><metadata key=\"bed_type\" value=\"Textured PEI Plate\"/></plate></config>"));
+        var layerRanges = configuredArchive.CreateEntry("Metadata/layer_config_ranges.xml");
+        await using (var entry = layerRanges.Open())
+            await entry.WriteAsync(Encoding.UTF8.GetBytes("<objects><object id=\"1\"><range min_z=\"0\" max_z=\"1\"><option opt_key=\"layer_height\">0.2</option></range></object></objects>"));
+        var configuredModel = configuredArchive.CreateEntry("3D/3dmodel.model");
+        await using (var entry = configuredModel.Open())
+            await entry.WriteAsync(Encoding.UTF8.GetBytes("<model xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources><object id=\"1\" type=\"model\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"4\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"6\" z=\"0\"/></vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh></object></resources></model>"));
+        var configuredContentTypes = configuredArchive.CreateEntry("[Content_Types].xml");
+        await using (var entry = configuredContentTypes.Open())
+            await entry.WriteAsync(Encoding.UTF8.GetBytes("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>"));
+    }
+    var matchingProductRecipe = new OrcaPrintRecipe(0.2, 15, 205, 60, false, 100, 0.4, "PLA");
+    Check(Orca3mfRecipeConflictChecker.HasProjectConfiguration(configuredThreeMfPath) && !Orca3mfRecipeConflictChecker.HasProjectConfiguration(threeMfPath),
+        "preflight identifica projetos com configuracao embutida sem confundir 3MF geometrico simples");
+    var presetMarkers = new[] { "Metadata/print_setting_global.config", "Metadata/process_settings_global.config",
+        "Metadata/filament_settings_global.config", "Metadata/machine_settings_global.config", "Metadata/custom_gcode_per_layer.xml" };
+    var presetMarkersDetected = true;
+    foreach (var (marker, index) in presetMarkers.Select((marker, index) => (marker, index)))
+    {
+        var presetOnlyPath = Path.Combine(tempRoot, $"model-preset-only-{index}.3mf");
+        await using (var presetOnlyFile = File.Create(presetOnlyPath))
+        using (var presetOnlyArchive = new ZipArchive(presetOnlyFile, ZipArchiveMode.Create))
+        {
+            var presetMetadata = presetOnlyArchive.CreateEntry(marker);
+            await using var entry = presetMetadata.Open();
+            await entry.WriteAsync(Encoding.UTF8.GetBytes("{}"));
+        }
+        presetMarkersDetected &= Orca3mfRecipeConflictChecker.HasProjectConfiguration(presetOnlyPath);
+    }
+    Check(presetMarkersDetected, "preflight bloqueia todos os marcadores de preset Orca reconhecidos mesmo sem configuracoes globais");
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(configuredThreeMfPath, matchingProductRecipe).Count == 0,
+        "receita igual ao projeto 3MF global, objeto, parte, placa e faixa nao cria conflito");
+    var rangeInfillPath = Path.Combine(tempRoot, "model-range-infill.3mf");
+    File.Copy(configuredThreeMfPath, rangeInfillPath);
+    using (var rangeArchive = ZipFile.Open(rangeInfillPath, ZipArchiveMode.Update))
+    {
+        rangeArchive.GetEntry("Metadata/layer_config_ranges.xml")!.Delete();
+        var rangeEntry = rangeArchive.CreateEntry("Metadata/layer_config_ranges.xml");
+        using var writer = new StreamWriter(rangeEntry.Open());
+        writer.Write("<objects><object id=\"1\"><range min_z=\"0\" max_z=\"1\"><option opt_key=\"sparse_infill_density\">30%</option></range></object></objects>");
+    }
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(rangeInfillPath, matchingProductRecipe)
+        .Any(conflict => conflict.Parameter == "infillPercent" && conflict.Scope == "z-range"),
+        "preflight detecta infill divergente em faixa de altura mesmo quando o projeto global corresponde");
+    Check(!Orca3mfRecipeConflictChecker.FindConflicts(rangeInfillPath, matchingProductRecipe with { InfillPercent = 30 })
+        .Any(conflict => conflict.Parameter == "infillPercent" && conflict.Scope == "z-range"),
+        "preflight aceita infill da faixa que coincide com a receita");
+    var rangeInfillBytes = await File.ReadAllBytesAsync(rangeInfillPath);
+    using (var rangeArchive = ZipFile.Open(rangeInfillPath, ZipArchiveMode.Update))
+    {
+        rangeArchive.GetEntry("Metadata/layer_config_ranges.xml")!.Delete();
+        var rangeEntry = rangeArchive.CreateEntry("Metadata/layer_config_ranges.xml");
+        using var writer = new StreamWriter(rangeEntry.Open());
+        writer.Write("<objects><object id=\"1\"><range min_z=\"0\" max_z=\"1\"><option opt_key=\"sparse_infill_density\">indefinido</option></range></object></objects>");
+    }
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(rangeInfillPath, matchingProductRecipe)
+        .Any(conflict => conflict.Parameter == "infillPercent" && conflict.Scope == "z-range"),
+        "preflight bloqueia infill de faixa que nao pode ser interpretado");
+    Check(Orca3mfRecipeConflictChecker.FindPrinterConflict(configuredThreeMfPath, "Bambu Lab", "A1 mini") is null &&
+        Orca3mfRecipeConflictChecker.FindPrinterConflict(configuredThreeMfPath, "Bambu Lab", "P1S") is not null,
+        "preflight valida o modelo de impressora embutido no projeto 3MF");
+    var incompleteThreeMfPath = Path.Combine(tempRoot, "model-config-incomplete.3mf");
+    await using (var incompleteFile = File.Create(incompleteThreeMfPath))
+    using (var incompleteArchive = new ZipArchive(incompleteFile, ZipArchiveMode.Create))
+    {
+        var projectSettings = incompleteArchive.CreateEntry("Metadata/project_settings.config");
+        await using var entry = projectSettings.Open();
+        await entry.WriteAsync(Encoding.UTF8.GetBytes("{\"printer_model\":\"Bambu Lab A1 mini\",\"layer_height\":0.2,\"sparse_infill_density\":\"15%\",\"enable_support\":\"0\",\"nozzle_temperature\":[205],\"nozzle_temperature_initial_layer\":[205],\"curr_bed_type\":\"Textured PEI Plate\",\"textured_plate_temp\":[60],\"textured_plate_temp_initial_layer\":[60],\"nozzle_diameter\":[0.4],\"filament_type\":[]}"));
+    }
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(incompleteThreeMfPath, matchingProductRecipe)
+        .Any(conflict => conflict.Parameter == "material"),
+        "preflight bloqueia configuracao sem material identificado ou com vetor de material vazio");
+    var missingMaterialThreeMfPath = Path.Combine(tempRoot, "model-config-missing-material.3mf");
+    await using (var missingMaterialFile = File.Create(missingMaterialThreeMfPath))
+    using (var missingMaterialArchive = new ZipArchive(missingMaterialFile, ZipArchiveMode.Create))
+    {
+        var projectSettings = missingMaterialArchive.CreateEntry("Metadata/project_settings.config");
+        await using var entry = projectSettings.Open();
+        await entry.WriteAsync(Encoding.UTF8.GetBytes("{\"printer_model\":\"Bambu Lab A1 mini\"}"));
+    }
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(missingMaterialThreeMfPath, matchingProductRecipe)
+        .Any(conflict => conflict.Parameter == "material"),
+        "preflight bloqueia material nao identificado no projeto 3MF");
+
+    string WritePlateTemperatureProject(string name, string? modelSettings, int coolTemperature = 35, int coolInitial = 35)
+    {
+        var path = Path.Combine(tempRoot, "model-bed-selection-" + name + ".3mf");
+        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        using (var writer = new StreamWriter(archive.CreateEntry("Metadata/project_settings.config").Open()))
+            writer.Write(JsonSerializer.Serialize(new
+            {
+                curr_bed_type = "Textured PEI Plate",
+                textured_plate_temp = new[] { 60 },
+                textured_plate_temp_initial_layer = new[] { 60 },
+                cool_plate_temp = new[] { coolTemperature },
+                cool_plate_temp_initial_layer = new[] { coolInitial }
+            }));
+        if (modelSettings is not null)
+        {
+            using var writer = new StreamWriter(archive.CreateEntry("Metadata/model_settings.config").Open());
+            writer.Write(modelSettings);
+        }
+        return path;
+    }
+    var reorderedPlateTemperaturePath = WritePlateTemperatureProject("reordered",
+        "<config><plate><metadata key=\"plater_id\" value=\"2\"/><metadata key=\"bed_type\" value=\"Default Plate\"/></plate><plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"bed_type\" value=\"Cool Plate\"/></plate></config>");
+    var selectedCoolRecipe = new OrcaPrintRecipe(null, null, null, 35, null, null, null, null, PlateIndex: 1);
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(reorderedPlateTemperaturePath, selectedCoolRecipe).Count == 0,
+        "preflight seleciona plater_id 1 fora de ordem e usa mesa Cool 35 em vez de global ou outra placa 60");
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(reorderedPlateTemperaturePath, selectedCoolRecipe with { PlateIndex = 2, BedTemperature = 60 }).Count == 0,
+        "preflight seleciona plater_id 2 fora de ordem e Default Plate herda mesa global 60");
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(reorderedPlateTemperaturePath, selectedCoolRecipe with { BedTemperature = 60 })
+        .Any(conflict => conflict.Parameter == "bedTemperature" && conflict.Scope == "plate-effective"),
+        "preflight rejeita receita global 60 para placa selecionada Cool 35");
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(reorderedPlateTemperaturePath, selectedCoolRecipe with { PlateIndex = 2 })
+        .Any(conflict => conflict.Parameter == "bedTemperature"),
+        "preflight rejeita receita da placa 1 ao selecionar placa 2");
+    foreach (var expectedTemperature in new[] { 35, 60 })
+        Check(Orca3mfRecipeConflictChecker.FindConflicts(reorderedPlateTemperaturePath, selectedCoolRecipe with { PlateIndex = null, BedTemperature = expectedTemperature })
+            .Any(conflict => conflict.Parameter == "bedTemperature"),
+            "preflight sem selecao compara conservadoramente todas as placas: " + expectedTemperature);
+    foreach (var differingTemperature in new[] { (Name: "next", Temperature: 40, Initial: 35, Scope: "plate-effective"),
+        (Name: "initial", Temperature: 35, Initial: 40, Scope: "plate-effective-initial-layer") })
+    {
+        var path = WritePlateTemperatureProject(differingTemperature.Name,
+            "<config><plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"bed_type\" value=\"Cool Plate\"/></plate></config>",
+            differingTemperature.Temperature, differingTemperature.Initial);
+        Check(Orca3mfRecipeConflictChecker.FindConflicts(path, selectedCoolRecipe)
+            .Any(conflict => conflict.Parameter == "bedTemperature" && conflict.Scope == differingTemperature.Scope),
+            "preflight compara temperatura da placa selecionada na camada: " + differingTemperature.Name);
+    }
+    var singleLegacyPlatePath = WritePlateTemperatureProject("legacy",
+        "<config><plate><metadata key=\"bed_type\" value=\"Cool Plate\"/></plate></config>");
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(singleLegacyPlatePath, selectedCoolRecipe with { PlateIndex = null }).Count == 0,
+        "preflight legado sem indice aceita placa sem plater_id e considera somente tipo efetivo");
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(singleLegacyPlatePath, selectedCoolRecipe)
+        .Any(conflict => conflict.Parameter == "plateIndex"),
+        "preflight com indice nao presume identidade de placa legada sem plater_id");
+    var globalOnlyBedPath = WritePlateTemperatureProject("global-only", null);
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(globalOnlyBedPath, selectedCoolRecipe with { PlateIndex = null, BedTemperature = 60 }).Count == 0,
+        "preflight sem placas e sem selecao usa tipo e temperatura globais");
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(globalOnlyBedPath, selectedCoolRecipe with { PlateIndex = null })
+        .Any(conflict => conflict.Parameter == "bedTemperature" && conflict.Scope == "project"),
+        "preflight fallback global rejeita temperatura divergente");
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(globalOnlyBedPath, selectedCoolRecipe)
+        .Any(conflict => conflict.Parameter == "plateIndex"),
+        "preflight nao usa fallback global para selecao de placa ausente");
+    foreach (var invalidPlateCase in new[]
+    {
+        (Name: "zero", Metadata: "<metadata key=\"plater_id\" value=\"0\"/>"),
+        (Name: "negative", Metadata: "<metadata key=\"plater_id\" value=\"-1\"/>"),
+        (Name: "noninteger", Metadata: "<metadata key=\"plater_id\" value=\"1.0\"/>"),
+        (Name: "nonnumeric", Metadata: "<metadata key=\"plater_id\" value=\"invalid\"/>"),
+        (Name: "overflow", Metadata: "<metadata key=\"plater_id\" value=\"2147483648\"/>"),
+        (Name: "empty", Metadata: "<metadata key=\"plater_id\" value=\"\"/>"),
+        (Name: "missing", Metadata: ""),
+        (Name: "duplicate-id", Metadata: "<metadata key=\"plater_id\" value=\"1\"/>"),
+        (Name: "duplicate-metadata", Metadata: "<metadata key=\"plater_id\" value=\"2\"/><metadata key=\"plater_id\" value=\"2\"/>")
+    })
+    {
+        var path = WritePlateTemperatureProject("invalid-" + invalidPlateCase.Name,
+            "<config><plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"bed_type\" value=\"Cool Plate\"/></plate><plate>" +
+            invalidPlateCase.Metadata + "<metadata key=\"bed_type\" value=\"Default Plate\"/></plate></config>");
+        Check(Orca3mfRecipeConflictChecker.FindConflicts(path, selectedCoolRecipe).Any(conflict => conflict.Parameter == "plateIndex"),
+            "preflight rejeita identidade ambigua mesmo fora da placa selecionada: " + invalidPlateCase.Name);
+    }
+    foreach (var invalidSelection in new[] { 0, -1, 3 })
+        Check(Orca3mfRecipeConflictChecker.FindConflicts(reorderedPlateTemperaturePath, selectedCoolRecipe with { PlateIndex = invalidSelection })
+            .Any(conflict => conflict.Parameter == "plateIndex"),
+            "preflight rejeita selecao inexistente ou invalida: " + invalidSelection);
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(singleLegacyPlatePath, selectedCoolRecipe with { BedTemperature = null })
+        .Any(conflict => conflict.Parameter == "plateIndex"),
+        "preflight valida identidade da placa selecionada mesmo sem temperatura manual");
+    var otherPlateSettingsPath = WritePlateTemperatureProject("other-settings",
+        "<config><plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"bed_type\" value=\"Cool Plate\"/></plate><plate><metadata key=\"plater_id\" value=\"2\"/><metadata key=\"layer_height\" value=\"0.3\"/></plate><object id=\"1\"><metadata key=\"layer_height\" value=\"0.3\"/></object></config>");
+    var otherPlateSettingsConflicts = Orca3mfRecipeConflictChecker.FindConflicts(otherPlateSettingsPath, selectedCoolRecipe with { LayerHeightMm = 0.2 });
+    Check(otherPlateSettingsConflicts.Any(conflict => conflict.Parameter == "layerHeightMm" && conflict.Scope == "plate") &&
+        otherPlateSettingsConflicts.Any(conflict => conflict.Parameter == "layerHeightMm" && conflict.Scope == "object") &&
+        !otherPlateSettingsConflicts.Any(conflict => conflict.Parameter == "bedTemperature"),
+        "selecao filtra somente mesa e preserva comparacao conservadora de demais ajustes e objetos");
+
+    var plateBedConflictPath = Path.Combine(tempRoot, "model-config-plate-bed-conflict.3mf");
+    await using (var plateBedFile = File.Create(plateBedConflictPath))
+    using (var plateBedArchive = new ZipArchive(plateBedFile, ZipArchiveMode.Create))
+    {
+        var projectSettings = plateBedArchive.CreateEntry("Metadata/project_settings.config");
+        await using (var entry = projectSettings.Open())
+            await entry.WriteAsync(Encoding.UTF8.GetBytes("{\"printer_model\":\"Bambu Lab A1 mini\",\"layer_height\":0.2,\"sparse_infill_density\":\"15%\",\"enable_support\":\"0\",\"nozzle_temperature\":[205],\"nozzle_temperature_initial_layer\":[205],\"curr_bed_type\":\"Textured PEI Plate\",\"textured_plate_temp\":[60],\"textured_plate_temp_initial_layer\":[60],\"cool_plate_temp\":[35],\"cool_plate_temp_initial_layer\":[35],\"nozzle_diameter\":[0.4],\"filament_type\":[\"PLA Basic\"]}"));
+        var modelSettings = plateBedArchive.CreateEntry("Metadata/model_settings.config");
+        await using (var entry = modelSettings.Open())
+            await entry.WriteAsync(Encoding.UTF8.GetBytes("<config><plate><metadata key=\"bed_type\" value=\"Cool Plate\"/></plate></config>"));
+    }
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(plateBedConflictPath, matchingProductRecipe)
+        .Any(conflict => conflict.Parameter == "bedTemperature" && conflict.Scope == "plate-effective"),
+        "preflight compara a temperatura efetiva herdada quando uma placa troca o tipo de mesa");
+    foreach (var bedCase in new[]
+    {
+        (Name: "default-textured", Global: (string?)"Textured PEI Plate", Plate: "Default Plate", Temperature: 60, Initial: 60, Expected: 60, ConflictScope: (string?)null),
+        (Name: "default-temperature-conflict", Global: (string?)"Textured PEI Plate", Plate: "Default Plate", Temperature: 65, Initial: 60, Expected: 60, ConflictScope: (string?)"plate-effective"),
+        (Name: "default-initial-conflict", Global: (string?)"Textured PEI Plate", Plate: "Default Plate", Temperature: 60, Initial: 65, Expected: 60, ConflictScope: (string?)"plate-effective-initial-layer"),
+        (Name: "unknown-bed", Global: (string?)"Textured PEI Plate", Plate: "Unknown Plate", Temperature: 60, Initial: 60, Expected: 60, ConflictScope: (string?)"plate-effective"),
+        (Name: "unrecognized-default", Global: (string?)"Textured PEI Plate", Plate: "Default", Temperature: 60, Initial: 60, Expected: 60, ConflictScope: (string?)"plate-effective"),
+        (Name: "default-missing-global", Global: (string?)null, Plate: "Default Plate", Temperature: 60, Initial: 60, Expected: 60, ConflictScope: (string?)"plate-effective"),
+        (Name: "default-unresolved-global", Global: (string?)"Default Plate", Plate: "Default Plate", Temperature: 60, Initial: 60, Expected: 60, ConflictScope: (string?)"plate-effective"),
+        (Name: "high-temp-global", Global: (string?)"High Temp Plate", Plate: "Default Plate", Temperature: 80, Initial: 80, Expected: 80, ConflictScope: (string?)null),
+        (Name: "high-temp-plate", Global: (string?)"High Temp Plate", Plate: "High Temp Plate", Temperature: 80, Initial: 80, Expected: 80, ConflictScope: (string?)null),
+        (Name: "high-temp-conflict", Global: (string?)"High Temp Plate", Plate: "High Temp Plate", Temperature: 85, Initial: 80, Expected: 80, ConflictScope: (string?)"plate-effective"),
+        (Name: "high-temp-initial-conflict", Global: (string?)"High Temp Plate", Plate: "High Temp Plate", Temperature: 80, Initial: 85, Expected: 80, ConflictScope: (string?)"plate-effective-initial-layer"),
+        (Name: "hot-plate-alias", Global: (string?)"Hot Plate", Plate: "Hot Plate", Temperature: 80, Initial: 80, Expected: 80, ConflictScope: (string?)null)
+    })
+    {
+        var bedCasePath = Path.Combine(tempRoot, "model-bed-" + bedCase.Name + ".3mf");
+        using (var bedCaseArchive = ZipFile.Open(bedCasePath, ZipArchiveMode.Create))
+        {
+            var hotPlate = bedCase.Global is "High Temp Plate" or "Hot Plate";
+            var projectValues = new Dictionary<string, object>
+            {
+                ["textured_plate_temp"] = new[] { hotPlate ? 35 : bedCase.Temperature },
+                ["textured_plate_temp_initial_layer"] = new[] { hotPlate ? 35 : bedCase.Initial },
+                ["hot_plate_temp"] = new[] { hotPlate ? bedCase.Temperature : 35 },
+                ["hot_plate_temp_initial_layer"] = new[] { hotPlate ? bedCase.Initial : 35 }
+            };
+            if (bedCase.Global is not null) projectValues["curr_bed_type"] = bedCase.Global;
+            using (var writer = new StreamWriter(bedCaseArchive.CreateEntry("Metadata/project_settings.config").Open()))
+                writer.Write(JsonSerializer.Serialize(projectValues));
+            using (var writer = new StreamWriter(bedCaseArchive.CreateEntry("Metadata/model_settings.config").Open()))
+                writer.Write($"<config><plate><metadata key=\"bed_type\" value=\"{bedCase.Plate}\"/></plate></config>");
+        }
+        var bedCaseConflicts = Orca3mfRecipeConflictChecker.FindConflicts(bedCasePath,
+            new OrcaPrintRecipe(null, null, null, bedCase.Expected, null, null, null, null));
+        Check(bedCase.ConflictScope is null ? bedCaseConflicts.Count == 0 :
+            bedCaseConflicts.Any(conflict => conflict.Parameter == "bedTemperature" && conflict.Scope == bedCase.ConflictScope),
+            "preflight resolve tipo de mesa e temperatura sem liberar configuracao ambigua: " + bedCase.Name);
+    }
+    var inheritedLocalBedPath = Path.Combine(tempRoot, "model-bed-default-local-conflict.3mf");
+    File.Copy(Path.Combine(tempRoot, "model-bed-default-textured.3mf"), inheritedLocalBedPath);
+    using (var inheritedLocalBedArchive = ZipFile.Open(inheritedLocalBedPath, ZipArchiveMode.Update))
+    {
+        inheritedLocalBedArchive.GetEntry("Metadata/model_settings.config")!.Delete();
+        using var writer = new StreamWriter(inheritedLocalBedArchive.CreateEntry("Metadata/model_settings.config").Open());
+        writer.Write("<config><plate><metadata key=\"bed_type\" value=\"Default Plate\"/><metadata key=\"textured_plate_temp\" value=\"65\"/></plate></config>");
+    }
+    Check(Orca3mfRecipeConflictChecker.FindConflicts(inheritedLocalBedPath,
+        new OrcaPrintRecipe(null, null, null, 60, null, null, null, null))
+        .Any(conflict => conflict.Parameter == "bedTemperature" && conflict.Scope == "plate"),
+        "preflight preserva comparacao de temperatura local da placa ao herdar tipo de mesa global");
+    var embeddedOrcaArgs = OrcaSlicerService.BuildArguments(inputPath, Path.Combine(tempRoot, "embedded.gcode.3mf"), officialProfile, exportGcode3mf: true, useEmbeddedProjectSettings: true);
+    Check(!embeddedOrcaArgs.Contains("--load-settings") && !embeddedOrcaArgs.Contains("--load-filaments") && embeddedOrcaArgs.Contains("--slice"),
+        "Orca CLI preserva receita embutida sem injetar presets de maquina, processo ou filamento");
+    var objectConflict = Orca3mfRecipeConflictChecker.FindConflicts(configuredThreeMfPath, matchingProductRecipe with { LayerHeightMm = 0.16 });
+    Check(objectConflict.Any(conflict => conflict.Parameter == "layerHeightMm" && conflict.Scope == "object"),
+        "receita divergente de camada por objeto bloqueia com escopo identificado");
+    var temperatureConflict = Orca3mfRecipeConflictChecker.FindConflicts(configuredThreeMfPath, matchingProductRecipe with { NozzleTemperature = 210 });
+    Check(temperatureConflict.Any(conflict => conflict.Parameter == "nozzleTemperature" && conflict.Scope == "project"),
+        "receita divergente de temperatura do bico bloqueia antes do slicing");
+    var nozzleConflict = Orca3mfRecipeConflictChecker.FindConflicts(configuredThreeMfPath, matchingProductRecipe with { NozzleMm = 0.6 });
+    Check(nozzleConflict.Any(conflict => conflict.Parameter == "nozzleMm"), "receita divergente do diametro de bico embutido bloqueia");
+    var materialConflict = Orca3mfRecipeConflictChecker.FindConflicts(configuredThreeMfPath, matchingProductRecipe with { Material = "PETG" });
+    Check(materialConflict.Any(conflict => conflict.Parameter == "material"), "material selecionado divergente do projeto 3MF bloqueia");
+    var scaleConflict = Orca3mfRecipeConflictChecker.FindConflicts(configuredThreeMfPath, matchingProductRecipe with { ScalePercent = 125 });
+    Check(scaleConflict.Any(conflict => conflict.Parameter == "scalePercent"), "escala nao neutra sem representacao comparavel no 3MF bloqueia");
+    var zeroInfillConflict = Orca3mfRecipeConflictChecker.FindConflicts(configuredThreeMfPath, matchingProductRecipe with { InfillPercent = 0 });
+    Check(zeroInfillConflict.Any(conflict => conflict.Parameter == "infillPercent"), "zero explicito da receita nao e descartado como valor ausente");
+    var supportConflict = Orca3mfRecipeConflictChecker.FindConflicts(configuredThreeMfPath, matchingProductRecipe with { Support = true });
+    Check(supportConflict.Any(conflict => conflict.Parameter == "support"), "false explicito de suporte e comparado com o 3MF");
+    var partConflict = Orca3mfRecipeConflictChecker.FindConflicts(configuredThreeMfPath, matchingProductRecipe with { InfillPercent = 20 });
+    Check(partConflict.Any(conflict => conflict.Parameter == "infillPercent" && conflict.Scope == "part"), "conflito de infill em parte e identificado mesmo com suporte serializado como zero");
+    var rangeConflict = Orca3mfRecipeConflictChecker.FindConflicts(configuredThreeMfPath, matchingProductRecipe with { LayerHeightMm = 0.24 });
+    Check(rangeConflict.Any(conflict => conflict.Parameter == "layerHeightMm" && conflict.Scope == "z-range"), "conflito de camada em intervalo Z bloqueia o projeto");
+    var plateTemperatureConflict = Orca3mfRecipeConflictChecker.FindConflicts(configuredThreeMfPath, matchingProductRecipe with { BedTemperature = 65 });
+    Check(plateTemperatureConflict.Any(conflict => conflict.Parameter == "bedTemperature" && conflict.Scope == "plate-effective"), "temperatura de mesa vetorial do tipo de placa selecionado e comparada");
+
     var invalidModelRejected = false;
     try { await OrcaModelAnalyzer.AnalyzeAsync(inputPath); }
     catch (InvalidDataException) { invalidModelRejected = true; }
@@ -693,6 +1230,11 @@ try
     var completeSlice = await orca.SliceModelAsync(executablePath, threeMfPath, Path.Combine(tempRoot, "slice-model", "out.gcode"), "Bambu Lab", "P1S");
     Check(completeSlice.Analysis.TriangleCount == 1 && completeSlice.Profile.Id == "bambu-p1s-pla-basic" && completeSlice.Artifact.Sha256.Length == 64, "pipeline C# local integra analise, perfil oficial, slicing e hash do artefato");
     Check(completeSlice.Metrics.EstimatedPrintSeconds == 3723 && completeSlice.Metrics.EstimatedFilamentGrams == 5.25 && completeSlice.Metrics.EstimatedFilamentMillimeters == 1234.5, "pipeline C# extrai tempo e consumo de filamento do G-code");
+    var selectedSlice = await new OrcaSlicerService(new FakeOrcaProcessRunner(writeOutput: true, multiplePlates: true))
+        .SliceModelAsync(executablePath, threeMfPath, Path.Combine(tempRoot, "slice-model-selected", "out.gcode.3mf"), "Bambu Lab", "P1S",
+            exportGcode3mf: true, recipe: geometryRecipe with { PlateIndex = 2 });
+    Check(selectedSlice.Artifact.PlateIndex == 2 && selectedSlice.Metrics.EstimatedPrintSeconds == 120 && selectedSlice.Metrics.EstimatedFilamentGrams == 9.5,
+        "pipeline C# propaga a placa resolvida para leitura de metricas do mesmo G-code validado");
     var nativeOrcaMetrics = OrcaGcodeMetricsReader.Parse("; model printing time: 10m 48s; total estimated time: 16m 32s\n; filament used [mm] = 1326.58\n; filament used [cm3] = 3.19\n");
     Check(nativeOrcaMetrics.EstimatedPrintSeconds == 992 && nativeOrcaMetrics.EstimatedFilamentMillimeters == 1326.58 && nativeOrcaMetrics.EstimatedFilamentGrams is null, "parser reconhece cabeçalho Orca 2.4.2 e não inventa massa sem densidade");
 
@@ -751,10 +1293,11 @@ try
         var environment = new Dictionary<string, string?> { ["FILA_AGENT_ORCA_SLICER_PATH"] = executablePath };
         var productionSlicer = new ProductionJobSlicingService(slicingCloud, slicingCache, new OrcaSlicerService(pinnedRunner), environment);
         var productionRequest = new ProductionJobSlicingRequest("77", productionFile with { StorageKey = "storage/job/77" },
-            new PrinterPinMetadata(Protocol: "bambu", Name: "P1S de teste", Manufacturer: "Bambu Lab", Model: "P1S", Ip: "10.70.0.1", Serial: "SERIAL-FIXTURE"));
+            new PrinterPinMetadata(Protocol: "bambu", Name: "P1S de teste", Manufacturer: "Bambu Lab", Model: "P1S", Ip: "10.70.0.1", Serial: "SERIAL-FIXTURE", NozzleMm: 0.4),
+            geometryRecipe);
         var productionResult = await productionSlicer.PrepareAsync(credentials, productionRequest);
         var sourcePath = Path.Combine(slicingCacheDirectory, $"{productionFileHash}.3mf");
-        Check(productionResult.Success && productionResult.Profile.Id == "bambu-p1s-pla-basic" &&
+        Check(productionResult.Success && productionResult.Profile.Id == "bambu-p1s-pla-basic-plate-1-v1" && productionResult.PlateIndex == 1 &&
             productionResult.Artifact.GetProperty("storageKey").GetString() == "gcode/fixture",
             "Production Job C# integra download, slicing e resposta do upload autenticado");
         Check(pinnedRunner.SourceWasPinnedDuringSlice && !File.Exists(sourcePath + ".pin") && File.Exists(sourcePath) &&
@@ -762,8 +1305,75 @@ try
             "Production Job C# mantém pin durante o slicing e libera pin e diretório temporário ao concluir");
         Check(slicingHandler.UploadCount == 1 && slicingHandler.LastAgentId == credentials.AgentId &&
             slicingHandler.LastIdempotencyKey == $"slice-77-{pinnedRunner.LastOutputSha256}" &&
-            slicingHandler.LastUploadBytes?.Length > 0 && slicingHandler.LastProfileId == "bambu-p1s-pla-basic",
-            "Production Job C# envia G-code, perfil e chave idempotente compatíveis com o backend");
+            slicingHandler.LastUploadBytes?.Length > 0 && slicingHandler.LastProfileId == "bambu-p1s-pla-basic-plate-1-v1",
+            "Production Job C# identifica perfil de artefato preparado para manter placa única no início");
+        Check(pinnedRunner.LastArguments is { } geometryArguments &&
+            geometryArguments.Contains("--layer-height") && geometryArguments.Contains("--sparse-infill-density") && geometryArguments.Contains("--enable-support=0"),
+            "Production Job encaminha receita explícita do produto ao Orca para 3MF geométrico");
+        foreach (var (printerNozzle, recipeNozzle, expectedError) in new (double?, double?, string)[]
+        {
+            (null, 0.4, "bico cadastrado"), (0.4, null, "bico da receita"),
+            (0, 0.4, "bico cadastrado"), (-0.4, 0.4, "bico cadastrado"),
+            (double.NaN, 0.4, "bico cadastrado"), (double.PositiveInfinity, 0.4, "bico cadastrado"),
+            (0.4, 0, "bico da receita"), (0.4, -0.4, "bico da receita"),
+            (0.4, double.NaN, "bico da receita"), (0.4, double.NegativeInfinity, "bico da receita"),
+            (0.6, 0.4, "diverge"), (0.4, 0.6, "diverge")
+        })
+        {
+            var executionsBefore = pinnedRunner.InvocationCount;
+            var uploadsBefore = slicingHandler.UploadCount;
+            var rejectedNozzle = false;
+            try
+            {
+                await productionSlicer.PrepareAsync(credentials, productionRequest with
+                {
+                    Printer = productionRequest.Printer with { NozzleMm = printerNozzle },
+                    Recipe = geometryRecipe with { NozzleMm = recipeNozzle }
+                });
+            }
+            catch (InvalidDataException error) when (error.Message.Contains(expectedError, StringComparison.OrdinalIgnoreCase))
+            { rejectedNozzle = true; }
+            Check(rejectedNozzle && pinnedRunner.InvocationCount == executionsBefore && slicingHandler.UploadCount == uploadsBefore && slicingCache.GetStats().PinnedFiles == 0,
+                $"Production Job valida bicos impressora={printerNozzle} receita={recipeNozzle} antes de pin, Orca e upload");
+        }
+        var absentRecipeRejected = false;
+        try { await productionSlicer.PrepareAsync(credentials, productionRequest with { Recipe = null }); }
+        catch (InvalidDataException error) when (error.Message.Contains("bico da receita", StringComparison.OrdinalIgnoreCase)) { absentRecipeRejected = true; }
+        Check(absentRecipeRejected && pinnedRunner.InvocationCount == 1 && slicingHandler.UploadCount == 1 && slicingCache.GetStats().PinnedFiles == 0,
+            "Production Job exige bico da receita mesmo quando a receita inteira esta ausente");
+        foreach (var unsupportedRecipe in new[]
+        {
+            geometryRecipe with { Material = "PETG" },
+            geometryRecipe with { NozzleTemperature = 215.5 },
+            geometryRecipe with { BedTemperature = 121 }
+        })
+        {
+            var executionsBefore = pinnedRunner.InvocationCount;
+            var uploadsBefore = slicingHandler.UploadCount;
+            var unsupportedRejected = false;
+            try { await productionSlicer.PrepareAsync(credentials, productionRequest with { Recipe = unsupportedRecipe }); }
+            catch (InvalidDataException) { unsupportedRejected = true; }
+            Check(unsupportedRejected && pinnedRunner.InvocationCount == executionsBefore && slicingHandler.UploadCount == uploadsBefore,
+                "3MF geometrico bloqueia receita nao aplicada antes de executar Orca ou enviar artefato");
+        }
+        foreach (var unvalidatedTemperatureRecipe in new[]
+        {
+            geometryRecipe with { NozzleTemperature = 215, BedTemperature = 65 },
+            geometryRecipe with { NozzleTemperature = 1500 },
+            geometryRecipe with { BedTemperature = 120 },
+            geometryRecipe with { NozzleTemperature = 0 },
+            geometryRecipe with { BedTemperature = 0 }
+        })
+        {
+            var executionsBefore = pinnedRunner.InvocationCount;
+            var uploadsBefore = slicingHandler.UploadCount;
+            var unvalidatedTemperatureRejected = false;
+            try { await productionSlicer.PrepareAsync(credentials, productionRequest with { Recipe = unvalidatedTemperatureRecipe }); }
+            catch (InvalidDataException error) when (error.Message.Contains("validacao por impressora e filamento", StringComparison.Ordinal))
+            { unvalidatedTemperatureRejected = true; }
+            Check(unvalidatedTemperatureRejected && pinnedRunner.InvocationCount == executionsBefore && slicingHandler.UploadCount == uploadsBefore && !File.Exists(sourcePath + ".pin"),
+                "Production Job bloqueia temperatura explicita sem validacao fisica antes de executar Orca, fixar arquivo ou enviar artefato");
+        }
         using var uploadedPackageStream = new MemoryStream(slicingHandler.LastUploadBytes!);
         using var uploadedPackage = new ZipArchive(uploadedPackageStream, ZipArchiveMode.Read);
         var packagedPlate = uploadedPackage.GetEntry("Metadata/plate_1.gcode");
@@ -772,6 +1382,23 @@ try
         Check(slicingHandler.LastFileFormat == "gcode" && slicingHandler.LastFileName?.EndsWith(".gcode.3mf", StringComparison.OrdinalIgnoreCase) == true &&
             packagedPlateText.Contains("G28", StringComparison.Ordinal) && productionResult.Metrics.EstimatedPrintSeconds == 3723,
             "Production Job Bambu envia pacote gcode.3mf valido no campo gcode atual e le metricas do G-code interno");
+    }
+
+    var nozzleVariantHandler = new PrintFileCloudHandler(productionFileBytes);
+    using (var nozzleVariantHttp = new HttpClient(nozzleVariantHandler))
+    using (var nozzleVariantCloud = new AgentCloudClient(new Uri("https://api.fixture/"), nozzleVariantHttp))
+    {
+        var nozzleVariantCache = new AgentPrintFileCache(nozzleVariantCloud, Path.Combine(tempRoot, "nozzle-variant-slice-cache"));
+        var nozzleVariantRunner = new FakeOrcaProcessRunner(writeOutput: true);
+        var nozzleVariantService = new ProductionJobSlicingService(nozzleVariantCloud, nozzleVariantCache,
+            new OrcaSlicerService(nozzleVariantRunner), new Dictionary<string, string?> { ["FILA_AGENT_ORCA_SLICER_PATH"] = executablePath });
+        var nozzleVariantResult = await nozzleVariantService.PrepareAsync(credentials,
+            new ProductionJobSlicingRequest("nozzle-variant-77", productionFile,
+                new PrinterPinMetadata(Protocol: "bambu", Name: "P1S 0.6", Manufacturer: "Bambu Lab", Model: "P1S", Serial: "SERIAL-06", NozzleMm: 0.6),
+                geometryRecipe with { NozzleMm = 0.6 }));
+        Check(nozzleVariantResult.Success && nozzleVariantResult.Profile.Id.StartsWith("bambu-p1s-pla-basic-nozzle-0.6mm", StringComparison.Ordinal) &&
+            nozzleVariantRunner.InvocationCount == 1 && nozzleVariantHandler.UploadCount == 1 && nozzleVariantCache.GetStats().PinnedFiles == 0,
+            "Production Job aplica bico correspondente de 0.6 mm com variante de perfis e completa upload");
     }
 
     var incompatibleSlicingHandler = new PrintFileCloudHandler(productionFileBytes);
@@ -787,7 +1414,7 @@ try
         {
             await incompatibleService.PrepareAsync(credentials,
                 new ProductionJobSlicingRequest("unsupported-engine-job", productionFile,
-                    new PrinterPinMetadata(Protocol: "bambu", Name: "P1S", Manufacturer: "Bambu Lab", Model: "P1S", Serial: "SERIAL-FIXTURE")));
+                    new PrinterPinMetadata(Protocol: "bambu", Name: "P1S", Manufacturer: "Bambu Lab", Model: "P1S", Serial: "SERIAL-FIXTURE", NozzleMm: 0.4), geometryRecipe));
         }
         catch (InvalidDataException error) when (error.Message.Contains("exige o motor validado 2.4.2", StringComparison.Ordinal))
         {
@@ -805,7 +1432,7 @@ try
     {
         var commandCacheDirectory = Path.Combine(tempRoot, "slice-command-cache");
         var commandCache = new AgentPrintFileCache(commandSlicingCloud, commandCacheDirectory);
-        var commandRunner = new FakeOrcaProcessRunner(writeOutput: true);
+        var commandRunner = new FakeOrcaProcessRunner(writeOutput: true, plateEntryName: "Metadata/plate_2.gcode");
         var commandSlicer = new ProductionJobSlicingService(commandSlicingCloud, commandCache,
             new OrcaSlicerService(commandRunner), new Dictionary<string, string?> { ["FILA_AGENT_ORCA_SLICER_PATH"] = executablePath });
         var commandDispatcher = new ProductionJobSlicingCommandHandler(commandSlicingCloud, commandOperations, commandSlicer);
@@ -820,11 +1447,13 @@ try
                     printer = new
                     {
                         protocol = "bambu", name = "P1S de teste", manufacturer = "Bambu Lab", model = "P1S",
-                        ip = "10.70.0.1", serial = "SERIAL-FIXTURE", accessCode = "must-not-be-persisted"
+                        ip = "10.70.0.1", serial = "SERIAL-FIXTURE", accessCode = "must-not-be-persisted", nozzleMm = 0.4
                     },
                     job = new
                     {
                         id = 77,
+                        printProfile = new { plateIndex = 2 },
+                        compatibility = new { nozzleMm = 0.4 },
                         printFile = new
                         {
                             storageKey = "storage/job/77", hash = productionFileHash, format = "3mf",
@@ -839,6 +1468,10 @@ try
         Check(commandResult is { Handled: true, Status: "completed" } &&
             commandResult.Result?.GetProperty("success").GetBoolean() == true && commandRunner.InvocationCount == 1,
             "dispatcher C# interpreta comando slice_print_job e executa download, Orca e upload uma vez");
+        Check(commandResult.Result?.GetProperty("plateIndex").GetInt32() == 2 &&
+            commandResult.Result?.GetProperty("profile").GetProperty("id").GetString() == "bambu-p1s-pla-basic-plate-2-v1" &&
+            commandRunner.LastArguments is { } selectedArguments && selectedArguments[Array.IndexOf(selectedArguments, "--slice") + 1] == "2",
+            "dispatcher transmite placa 2 da receita ate CLI, perfil enviado e resultado JSON persistido");
         Check(commandOperations.ListPendingCompletions().Single().CommandId == "slice-command-77" &&
             commandSlicingHandler.CompletionCount == 1 && commandSlicingHandler.LastCompletionSuccess == true,
             "resultado do comando fica na outbox local quando a conclusao da API falha");
@@ -857,10 +1490,176 @@ try
             commandSlicingHandler.UploadCount == 1 && commandSlicingHandler.CompletionCount == 2,
             "comando duplicado devolve resultado local sem repetir slicing ou upload");
 
+        var materialWithoutProfile = JsonSerializer.SerializeToElement(new { command = new
+        {
+            id = "slice-material-without-profile", type = "slice_print_job", payload = new
+            {
+                printer = new { protocol = "bambu", manufacturer = "Bambu Lab", model = "P1S", nozzleMm = 0.4 },
+                job = new { id = 77, filamentMaterial = "PETG", compatibility = new { nozzleMm = 0.4 }, printFile = new
+                { storageKey = "storage/job/77", hash = productionFileHash, format = "3mf", sizeBytes = productionFileBytes.LongLength } }
+            }
+        } });
+        var rejectedMaterialCommand = await commandDispatcher.TryDispatchPendingAsync(credentials, materialWithoutProfile);
+        Check(rejectedMaterialCommand.Result?.GetProperty("success").GetBoolean() == false &&
+            rejectedMaterialCommand.Result?.GetProperty("error").GetString()?.Contains("PLA", StringComparison.Ordinal) == true && commandRunner.InvocationCount == 1 && commandSlicingHandler.UploadCount == 1,
+            "dispatcher nao descarta material PETG quando printProfile esta ausente");
+        var nozzleWithoutProfile = JsonSerializer.SerializeToElement(new { command = new
+        {
+            id = "slice-nozzle-without-profile", type = "slice_print_job", payload = new
+            {
+                printer = new { protocol = "bambu", manufacturer = "Bambu Lab", model = "P1S", nozzleMm = 0.6 },
+                job = new { id = 77, compatibility = new { nozzleMm = 0.6 }, printFile = new
+                { storageKey = "storage/job/77", hash = productionFileHash, format = "3mf", sizeBytes = productionFileBytes.LongLength } }
+            }
+        } });
+        var acceptedNozzleCommand = await commandDispatcher.TryDispatchPendingAsync(credentials, nozzleWithoutProfile);
+        Check(acceptedNozzleCommand.Result?.GetProperty("success").GetBoolean() == true &&
+            acceptedNozzleCommand.Result?.GetProperty("profile").GetProperty("id").GetString()?.EndsWith("nozzle-0.6mm-plate-2-v1", StringComparison.Ordinal) == true &&
+            commandRunner.InvocationCount == 2 && commandSlicingHandler.UploadCount == 2,
+            "dispatcher aplica perfil de bico 0.6 quando printProfile esta ausente");
+        foreach (var (printerNozzleJson, recipeNozzleJson, expectedError, index) in new[]
+        {
+            ("", ",\"compatibility\":{\"nozzleMm\":0.4}", "bico cadastrado"),
+            (",\"nozzleMm\":0.4", "", "bico da receita"),
+            (",\"nozzleMm\":null", ",\"compatibility\":{\"nozzleMm\":0.4}", "bico cadastrado"),
+            (",\"nozzleMm\":0", ",\"compatibility\":{\"nozzleMm\":0.4}", "bico cadastrado"),
+            (",\"nozzleMm\":\"0.4\"", ",\"compatibility\":{\"nozzleMm\":0.4}", "Cadastro da impressora"),
+            (",\"nozzleMm\":false", ",\"compatibility\":{\"nozzleMm\":0.4}", "Cadastro da impressora"),
+            (",\"nozzleMm\":1e400", ",\"compatibility\":{\"nozzleMm\":0.4}", "Cadastro da impressora"),
+            (",\"nozzleMm\":0.4", ",\"compatibility\":{\"nozzleMm\":\"0.4\"}", "Receita do produto"),
+            (",\"nozzleMm\":0.4", ",\"compatibility\":{\"nozzleMm\":0.6}", "diverge")
+        }.Select((test, index) => (test.Item1, test.Item2, test.Item3, index)))
+        {
+            var invalidNozzleCommand = JsonSerializer.Deserialize<JsonElement>(
+                "{\"command\":{\"id\":\"invalid-nozzle-" + index + "\",\"type\":\"slice_print_job\",\"payload\":{" +
+                "\"printer\":{\"protocol\":\"bambu\",\"manufacturer\":\"Bambu Lab\",\"model\":\"P1S\"" + printerNozzleJson + "}," +
+                "\"job\":{\"id\":77,\"printFile\":{\"storageKey\":\"storage/job/77\",\"format\":\"3mf\"}" + recipeNozzleJson + "}}}}");
+            var invalidNozzleResult = await commandDispatcher.TryDispatchPendingAsync(credentials, invalidNozzleCommand);
+            Check(invalidNozzleResult.Result?.GetProperty("success").GetBoolean() == false &&
+                invalidNozzleResult.Result?.GetProperty("error").GetString()?.Contains(expectedError, StringComparison.OrdinalIgnoreCase) == true &&
+                commandRunner.InvocationCount == 2 && commandSlicingHandler.UploadCount == 2 && commandCache.GetStats().PinnedFiles == 0,
+                $"dispatcher preserva e valida bico cadastrado versus receita no payload {index}");
+        }
+
         var unrelatedCommand = JsonSerializer.SerializeToElement(new { command = new { id = "status-1", type = "printer_status" } });
         var notHandled = await commandDispatcher.TryDispatchPendingAsync(credentials, unrelatedCommand);
         Check(!notHandled.Handled && commandOperations.ListPendingCompletions().Count == 0,
             "dispatcher de slicing nao consome comandos de outros tipos");
+        foreach (var (invalidPlate, index) in new[] { "0", "-1", "1.5", "\"2\"", "2147483648" }.Select((value, index) => (value, index)))
+        {
+            var invalidCommand = JsonSerializer.SerializeToElement(new
+            {
+                command = new { id = $"invalid-plate-{index}", type = "slice_print_job", payload = new
+                {
+                    printer = new { protocol = "bambu", manufacturer = "Bambu Lab", model = "P1S" },
+                    job = new { id = 77, printFile = new { storageKey = "storage/job/77", format = "3mf" },
+                        printProfile = JsonSerializer.Deserialize<JsonElement>("{\"plateIndex\":" + invalidPlate + "}") }
+                } }
+            });
+            var invalidResult = await commandDispatcher.TryDispatchPendingAsync(credentials, invalidCommand);
+            Check(invalidResult.Result?.GetProperty("success").GetBoolean() == false && commandRunner.InvocationCount == 2,
+                $"dispatcher bloqueia plateIndex invalido {invalidPlate} antes de executar Orca");
+        }
+    }
+
+    var configuredThreeMfBytes = await File.ReadAllBytesAsync(configuredThreeMfPath);
+    var rangeSlicingHandler = new PrintFileCloudHandler(rangeInfillBytes);
+    using (var rangeHttp = new HttpClient(rangeSlicingHandler))
+    using (var rangeCloud = new AgentCloudClient(new Uri("https://api.fixture/"), rangeHttp))
+    {
+        var rangeCache = new AgentPrintFileCache(rangeCloud, Path.Combine(tempRoot, "range-slice-cache"));
+        var rangeRunner = new FakeOrcaProcessRunner(writeOutput: true);
+        var rangeSlicer = new ProductionJobSlicingService(rangeCloud, rangeCache,
+            new OrcaSlicerService(rangeRunner), new Dictionary<string, string?> { ["FILA_AGENT_ORCA_SLICER_PATH"] = executablePath });
+        var rangeHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(rangeInfillBytes)).ToLowerInvariant();
+        var rangeFile = new AgentPrintFileDescriptor("storage/range/79", rangeHash, "3mf", rangeInfillBytes.LongLength, "range.3mf");
+        var rangeBlocked = false;
+        try
+        {
+            await rangeSlicer.PrepareAsync(credentials, new ProductionJobSlicingRequest("range-conflict-79", rangeFile,
+                new PrinterPinMetadata(Protocol: "bambu", Name: "A1 mini", Manufacturer: "Bambu Lab", Model: "A1 mini", Serial: "SERIAL-FIXTURE", NozzleMm: 0.4), matchingProductRecipe));
+        }
+        catch (InvalidDataException error) when (error.Message.Contains("infillPercent (z-range)", StringComparison.Ordinal)) { rangeBlocked = true; }
+        Check(rangeBlocked && rangeRunner.InvocationCount == 0 && rangeSlicingHandler.UploadCount == 0 && rangeCache.GetStats().PinnedFiles == 0,
+            "conflito de infill por faixa impede execucao Orca, upload e pin do arquivo");
+    }
+    var configuredThreeMfHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(configuredThreeMfBytes)).ToLowerInvariant();
+    var configuredPrintFile = new AgentPrintFileDescriptor("storage/configured/78", configuredThreeMfHash, "3mf", configuredThreeMfBytes.LongLength, "configured.3mf");
+    var configuredSlicingHandler = new PrintFileCloudHandler(configuredThreeMfBytes);
+    using (var configuredSlicingHttp = new HttpClient(configuredSlicingHandler))
+    using (var configuredSlicingCloud = new AgentCloudClient(new Uri("https://api.fixture/"), configuredSlicingHttp))
+    using (var configuredOperations = new AgentLocalOperationsStore(Path.Combine(tempRoot, "configured-slice-operations.sqlite")))
+    {
+        var configuredCache = new AgentPrintFileCache(configuredSlicingCloud, Path.Combine(tempRoot, "configured-slice-cache"));
+        var configuredRunner = new FakeOrcaProcessRunner(writeOutput: true);
+        var configuredSlicer = new ProductionJobSlicingService(configuredSlicingCloud, configuredCache,
+            new OrcaSlicerService(configuredRunner), new Dictionary<string, string?> { ["FILA_AGENT_ORCA_SLICER_PATH"] = executablePath });
+        var configuredDispatcher = new ProductionJobSlicingCommandHandler(configuredSlicingCloud, configuredOperations, configuredSlicer);
+        var configuredCommand = JsonSerializer.SerializeToElement(new
+        {
+            command = new
+            {
+                id = "slice-configured-78", type = "slice_print_job",
+                payload = new
+                {
+                    printer = new { protocol = "bambu", name = "P1S", manufacturer = "Bambu Lab", model = "P1S", serial = "SERIAL-FIXTURE", nozzleMm = 0.4 },
+                    job = new
+                    {
+                        id = 78,
+                        printFile = new { storageKey = configuredPrintFile.StorageKey, hash = configuredPrintFile.Hash, format = configuredPrintFile.Format, sizeBytes = configuredPrintFile.SizeBytes, name = configuredPrintFile.Name },
+                        filamentMaterial = "PLA",
+                        printProfile = new { layerHeightMm = 0.16, infillPercent = 15, nozzleTemperature = 205, bedTemperature = 60, support = false, scalePercent = 100 },
+                        compatibility = new { nozzleMm = 0.4, materials = new[] { "PLA" } }
+                    }
+                }
+            }
+        });
+        var configuredResult = await configuredDispatcher.TryDispatchPendingAsync(credentials, configuredCommand);
+        var configuredFailure = configuredResult.Result?.GetProperty("error").GetString();
+        Check(configuredResult.Result?.GetProperty("success").GetBoolean() == false &&
+            configuredFailure?.Contains("layerHeightMm (object)", StringComparison.Ordinal) == true &&
+            configuredRunner.InvocationCount == 0 && configuredSlicingHandler.UploadCount == 0 && configuredCache.GetStats().PinnedFiles == 0,
+            "dispatcher compara receita recebida, conclui negativamente o conflito do 3MF e bloqueia Orca, upload e pin");
+
+        var embeddedSettingsSliced = await configuredSlicer.PrepareAsync(credentials, new ProductionJobSlicingRequest("configured-matching-78", configuredPrintFile,
+            new PrinterPinMetadata(Protocol: "bambu", Name: "A1 mini", Manufacturer: "Bambu Lab", Model: "A1 mini", Serial: "SERIAL-FIXTURE", NozzleMm: 0.4), matchingProductRecipe));
+        Check(embeddedSettingsSliced.Success && configuredRunner.InvocationCount == 1 && configuredSlicingHandler.UploadCount == 1 &&
+            configuredRunner.LastArguments is { } embeddedArguments && !embeddedArguments.Contains("--load-settings") && !embeddedArguments.Contains("--load-filaments") &&
+            !embeddedArguments.Contains("--layer-height") && !embeddedArguments.Contains("--sparse-infill-density") &&
+            !embeddedArguments.Any(argument => argument.StartsWith("--nozzle-temperature", StringComparison.Ordinal) || argument.Contains("-plate-temp", StringComparison.Ordinal)) &&
+            !embeddedArguments.Any(argument => argument.StartsWith("--enable-support", StringComparison.Ordinal)) &&
+            configuredCache.GetStats().PinnedFiles == 0,
+            "projeto 3MF compatível fatia usando sua receita embutida e envia artefato sem presets externos");
+        foreach (var (printerNozzle, recipeNozzle, expectedError) in new (double?, double?, string)[]
+        {
+            (null, 0.4, "bico cadastrado"), (0.4, null, "bico da receita"),
+            (0.6, 0.4, "diverge"), (double.NaN, 0.4, "bico cadastrado"), (0.4, 0, "bico da receita")
+        })
+        {
+            var embeddedNozzleRejected = false;
+            try
+            {
+                await configuredSlicer.PrepareAsync(credentials, new ProductionJobSlicingRequest("configured-nozzle-conflict", configuredPrintFile,
+                    new PrinterPinMetadata(Protocol: "bambu", Manufacturer: "Bambu Lab", Model: "A1 mini", NozzleMm: printerNozzle),
+                    matchingProductRecipe with { NozzleMm = recipeNozzle }));
+            }
+            catch (InvalidDataException error) when (error.Message.Contains(expectedError, StringComparison.OrdinalIgnoreCase)) { embeddedNozzleRejected = true; }
+            Check(embeddedNozzleRejected && configuredRunner.InvocationCount == 1 && configuredSlicingHandler.UploadCount == 1 && configuredCache.GetStats().PinnedFiles == 0,
+                "projeto 3MF embutido tambem exige correspondencia entre bico cadastrado e receita antes de pin, Orca e upload");
+        }
+
+        var mismatchRunner = new FakeOrcaProcessRunner(writeOutput: true);
+        var mismatchSlicer = new ProductionJobSlicingService(configuredSlicingCloud, configuredCache,
+            new OrcaSlicerService(mismatchRunner), new Dictionary<string, string?> { ["FILA_AGENT_ORCA_SLICER_PATH"] = executablePath });
+        var mismatchingMachineBlocked = false;
+        try
+        {
+            await mismatchSlicer.PrepareAsync(credentials, new ProductionJobSlicingRequest("configured-wrong-machine-78", configuredPrintFile,
+                new PrinterPinMetadata(Protocol: "bambu", Name: "P1S", Manufacturer: "Bambu Lab", Model: "P1S", Serial: "SERIAL-FIXTURE", NozzleMm: 0.4), matchingProductRecipe));
+        }
+        catch (InvalidDataException error) when (error.Message.Contains("modelo da impressora", StringComparison.OrdinalIgnoreCase)) { mismatchingMachineBlocked = true; }
+        Check(mismatchingMachineBlocked && mismatchRunner.InvocationCount == 0 && configuredSlicingHandler.UploadCount == 1 && configuredCache.GetStats().PinnedFiles == 0,
+            "projeto 3MF de outro modelo bloqueia antes do Orca e do upload");
     }
 
     var rejectingRunner = new FakeOrcaProcessRunner(writeOutput: true);
@@ -1009,11 +1808,104 @@ try
         "Bambu C# autentica MQTT com IP, porta, serial, LAN Access Code e keepalive atuais");
     Check(bambuMqtt.Subscriptions.SequenceEqual([("device/PFTESTP1S0001/report", 0)]) && bambuMqtt.Options!.ClientId.StartsWith("fila-agent-", StringComparison.Ordinal),
         "Bambu C# assina o tópico report em QoS 0 e usa client ID da nova marca");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"gcode_state\":\"RUNNING\"}}");
+    Check(bambuConnection.LastStatus is null, "Bambu ignora delta recebido antes do snapshot completo");
+    bambuMqtt.OnPushAll = () => bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"bed_temper\":60}}");
     var bambuStatus = await bambuAdapter.GetStatusAsync(bambuConnection);
+    Check(bambuStatus is { State: "RUNNING" }, "Bambu aguarda status com estado quando o primeiro pushall e incompleto");
     Check(bambuMqtt.Published[^1] is { Topic: "device/PFTESTP1S0001/request", Qos: 0 } && bambuMqtt.Published[^1].Payload.Contains("\"pushall\"", StringComparison.Ordinal),
         "Bambu C# solicita pushall no tópico request em QoS 0");
     Check(bambuStatus is { Connected: true, Protocol: "bambu", State: "RUNNING", Progress: 34, RemainingMinutes: 18, ActualPrintSeconds: 72, ActualFilamentGrams: 4.2, ActualFilamentMillimeters: 1340, CurrentLayer: 12, TotalLayers: 90, NozzleTemperature: 211, NozzleTargetTemperature: 220, BedTemperature: 61, BedTargetTemperature: 65, File: "fixture.3mf" } && bambuConnection.LastStatus == bambuStatus,
         "Bambu C# normaliza status, métricas e temperaturas e mantém o último evento de telemetria");
+    bambuMqtt.OnPushAll = () => bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"bed_temper\":50}}");
+    var refreshedBambuStatus = await bambuAdapter.GetStatusAsync(bambuConnection);
+    Check(refreshedBambuStatus is { State: "RUNNING", BedTemperature: 61 }, "consulta Bambu aguarda full quando delta de base anterior chega antes da resposta");
+    bambuMqtt.OnPushAll = null;
+    using (var cancelBambuQuery = new CancellationTokenSource())
+    {
+        bambuMqtt.OnPushAll = () => { cancelBambuQuery.Cancel(); throw new OperationCanceledException("LAN-SECRET-FIXTURE", new Exception("LAN-SECRET-FIXTURE"), cancelBambuQuery.Token); };
+        var queryCancelled = false;
+        try { await bambuAdapter.GetStatusAsync(bambuConnection, cancelBambuQuery.Token); }
+        catch (OperationCanceledException error) { queryCancelled = error.CancellationToken == cancelBambuQuery.Token && error.InnerException is null && !error.ToString().Contains("LAN-SECRET-FIXTURE", StringComparison.Ordinal); }
+        Check(queryCancelled, "consulta Bambu preserva cancelamento durante publicacao MQTT");
+        bambuMqtt.OnPushAll = null;
+    }
+    bambuMqtt.OnPushAll = () => throw new OperationCanceledException("LAN-SECRET-FIXTURE");
+    var unexpectedCancelRedacted = false;
+    try { await bambuAdapter.GetStatusAsync(bambuConnection); }
+    catch (InvalidOperationException error) { unexpectedCancelRedacted = !error.ToString().Contains("LAN-SECRET-FIXTURE", StringComparison.Ordinal); }
+    Check(unexpectedCancelRedacted, "cancelamento MQTT nao solicitado permanece erro redigido");
+    bambuMqtt.OnPushAll = null;
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"gcode_state\":\"RUNNING\",\"mc_percent\":25,\"bed_temper\":60,\"ams\":{\"tray\":[{\"id\":1,\"color\":\"red\"},{\"id\":2,\"color\":\"green\"}],\"system\":{\"enabled\":true,\"mode\":\"AMS\"}}}}");
+    var fullBambuStatus = bambuConnection.LastStatus;
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"bed_temper\":59}}");
+    Check(bambuConnection.LastStatus == fullBambuStatus, "Bambu preserva o ultimo status observado quando chega um relatorio completo sem estado");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"gcode_state\":\"FINISH\"}}");
+    Check(bambuConnection.LastStatus == fullBambuStatus, "Bambu nao mescla delta com base anterior apos novo snapshot incompleto");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"gcode_state\":\"RUNNING\",\"mc_percent\":25,\"bed_temper\":60,\"ams\":{\"tray\":[{\"id\":1,\"color\":\"red\"},{\"id\":2,\"color\":\"green\"}],\"system\":{\"enabled\":true,\"mode\":\"AMS\"}}}}");
+    fullBambuStatus = bambuConnection.LastStatus;
+    bambuMqtt.Emit("{\"info\":{\"command\":\"get_version\",\"module\":[]}}");
+    Check(bambuConnection.LastStatus == fullBambuStatus && fullBambuStatus is { State: "RUNNING", Progress: 25, BedTemperature: 60 },
+        "Bambu ignores info package without print object and preserves telemetry snapshot");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"bed_temper\":61,\"ams\":{\"tray\":[{\"id\":2,\"color\":\"blue\"}],\"system\":{\"enabled\":false}}}}");
+    var mergedBambuStatus = bambuConnection.LastStatus;
+    Check(mergedBambuStatus is { State: "RUNNING", Progress: 25, RemainingMinutes: null, BedTemperature: 61 } &&
+        mergedBambuStatus.Raw.GetProperty("print").GetProperty("ams").GetProperty("tray").GetArrayLength() == 1 &&
+        mergedBambuStatus.Raw.GetProperty("print").GetProperty("ams").GetProperty("tray")[0].GetProperty("color").GetString() == "blue" &&
+        mergedBambuStatus.Raw.GetProperty("print").GetProperty("ams").GetProperty("system").GetProperty("enabled").GetBoolean() == false,
+        "Bambu mescla delta com snapshot sem perder campos e objetos aninhados não alterados");
+    Check(mergedBambuStatus.Raw.GetProperty("print").GetProperty("ams").GetProperty("system").GetProperty("mode").GetString() == "AMS",
+        "Bambu preserves nested properties omitted from a delta");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":2,\"bed_temper\":60}}");
+    Check(bambuConnection.LastStatus == mergedBambuStatus, "Bambu ignora tipo de mensagem push_status desconhecido");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"gcode_state\":\"FINISH\"}}");
+    Check(bambuConnection.LastStatus == mergedBambuStatus, "Bambu descarta deltas até receber novo snapshot após tipo desconhecido");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"project_file\",\"gcode_state\":\"FINISH\"}}");
+    Check(bambuConnection.LastStatus?.State == "RUNNING", "Bambu ignora resposta de comando que contem estado anterior");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"gcode_state\":\"PAUSE\"}}");
+    Check(bambuConnection.LastStatus?.State == "PAUSE", "Bambu aceita telemetria push_status com estado");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"print_status\":\"PAUSE\"}}");
+    Check(bambuConnection.LastStatus?.State == "PAUSE", "Bambu aceita print_status textual como estado alternativo");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"gcode_state\":\"  \",\"print_status\":\"RUNNING\"}}");
+    Check(bambuConnection.LastStatus?.State == "RUNNING", "Bambu usa estado alternativo quando gcode_state esta vazio");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"gcode_state\":42,\"print_status\":\"PAUSE\"}}");
+    Check(bambuConnection.LastStatus?.State == "PAUSE", "Bambu usa estado alternativo quando gcode_state nao e texto");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"gcode_state\":\"RUNNING\",\"print_status\":\"PAUSE\"}}");
+    Check(bambuConnection.LastStatus?.State == "RUNNING", "Bambu preserva prioridade de gcode_state valido");
+    var beforeConflictingDelta = bambuConnection.LastStatus;
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"print_status\":\"FINISH\"}}");
+    Check(bambuConnection.LastStatus == beforeConflictingDelta, "Bambu nao publica estado herdado diante de delta alternativo conflitante");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"gcode_state\":\"FINISH\"}}");
+    Check(bambuConnection.LastStatus == beforeConflictingDelta, "Bambu descarta deltas apos conflito ate novo full");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"gcode_state\":\"RUNNING\"}}");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"bed_temper\":62}}");
+    Check(bambuConnection.LastStatus is { State: "RUNNING", BedTemperature: 62 }, "Bambu retoma deltas normais apos novo full");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"gcode_state\":\"FINISH\"}}");
+    var beforeReverseConflict = bambuConnection.LastStatus;
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"print_status\":\"RUNNING\"}}");
+    Check(bambuConnection.LastStatus == beforeReverseConflict, "Bambu nao republica terminal herdado em conflito inverso");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"print_status\":\"RUNNING\"}}");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"print_status\":\"PAUSE\"}}");
+    Check(bambuConnection.LastStatus?.State == "PAUSE", "Bambu preserva deltas da base com estado alternativo");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"gcode_state\":\"RUNNING\"}}");
+    Check(bambuConnection.LastStatus?.State == "RUNNING", "Bambu aceita gcode_state atualizado sobre base alternativa");
+    foreach (var invalidState in new[] { "null", "42", "false", "\"  \"" })
+    {
+        bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"gcode_state\":\"RUNNING\",\"print_status\":\"FINISH\"}}");
+        var beforeInvalidDelta = bambuConnection.LastStatus;
+        bambuMqtt.Emit($"{{\"print\":{{\"command\":\"push_status\",\"msg\":1,\"gcode_state\":{invalidState}}}}}");
+        Check(bambuConnection.LastStatus == beforeInvalidDelta, "Bambu nao promove estado herdado apos delta explicitamente invalido");
+    }
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"gcode_state\":\"RUNNING\"}}");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"gcode_state\":null,\"print_status\":\"PAUSE\"}}");
+    Check(bambuConnection.LastStatus?.State == "PAUSE", "Bambu aceita alternativa valida explicitamente recebida com primario invalido");
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"gcode_state\":\"FINISH\"}}");
+    var beforeInvalidAlternate = bambuConnection.LastStatus;
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":1,\"print_status\":null}}");
+    Check(bambuConnection.LastStatus == beforeInvalidAlternate, "Bambu nao republica terminal quando alternativa recebida e invalida");
+    var lastValidBambuStatus = bambuConnection.LastStatus;
+    bambuMqtt.Emit("{\"print\":{\"command\":\"push_status\",\"msg\":0,\"gcode_state\":false,\"print_status\":\"  \"}}");
+    Check(bambuConnection.LastStatus == lastValidBambuStatus, "Bambu ignora snapshot com ambos estados invalidos");
     await bambuAdapter.PauseAsync(bambuConnection);
     await bambuAdapter.ResumeAsync(bambuConnection);
     await bambuAdapter.CancelAsync(bambuConnection);
@@ -1025,6 +1917,12 @@ try
     await File.WriteAllTextAsync(bambuFilePath, "fixture 3mf");
     using var bambuProfileDocument = JsonDocument.Parse("{\"plateIndex\":2,\"useAms\":false,\"ams_mapping\":[{\"ams\":0,\"tray\":1}],\"timelapse\":true,\"flowCalibration\":false,\"bedLeveling\":true,\"layerInspect\":false,\"vibrationCalibration\":true}");
     bambuUploadEvents.Clear();
+    bambuMqtt.OnStartPublish = () =>
+    {
+        using var request = JsonDocument.Parse(bambuMqtt.Published[^1].Payload);
+        var sequenceId = request.RootElement.GetProperty("print").GetProperty("sequence_id").GetString();
+        bambuMqtt.Emit($"{{\"print\":{{\"command\":\"project_file\",\"sequence_id\":\"{sequenceId}\",\"result\":\"success\"}}}}");
+    };
     var bambuPrint = await bambuAdapter.StartPrintAsync(bambuConnection, new BambuPrintJob(
         new BambuPrintFile(bambuFilePath, "peça teste.3mf", "3mf"),
         Title: "Peça de teste",
@@ -1034,10 +1932,36 @@ try
     var bambuUpload = bambuUploader.Uploads.Single();
     Check(bambuUpload is { Ip: "192.168.2.50", Serial: "PFTESTP1S0001", Port: 990, AccessCode: "LAN-SECRET-FIXTURE", LocalPath: var uploadedPath, RemotePath: "/cache/pe_a_teste.gcode.3mf" } && uploadedPath == Path.GetFullPath(bambuFilePath) && bambuUploadEvents.SequenceEqual(["upload", "publish"]),
         "Bambu C# valida a identidade serial também no FTPS antes de iniciar impressão");
-    Check(bambuPrint is { Success: true, Started: true, Uploaded: true, Command: "project_file", RemotePath: "/cache/pe_a_teste.gcode.3mf" } && bambuPrintPayload.GetProperty("url").GetString() == "ftp:///cache/pe_a_teste.gcode.3mf" && bambuPrintPayload.GetProperty("param").GetString() == "Metadata/plate_2.gcode" && bambuPrintPayload.GetProperty("subtask_name").GetString() == "Peça de teste",
+    Check(bambuPrint is { Success: true, Started: false, StartConfirmation: "unconfirmed", Uploaded: true, Command: "project_file", RemotePath: "/cache/pe_a_teste.gcode.3mf" } && bambuPrintPayload.GetProperty("url").GetString() == "ftp:///cache/pe_a_teste.gcode.3mf" && bambuPrintPayload.GetProperty("param").GetString() == "Metadata/plate_2.gcode" && bambuPrintPayload.GetProperty("subtask_name").GetString() == "Peça de teste",
         "Bambu C# conserva o payload project_file, plate e nome da tarefa atuais");
     Check(!bambuPrintPayload.GetProperty("use_ams").GetBoolean() && bambuPrintPayload.GetProperty("ams_mapping").GetArrayLength() == 1 && bambuPrintPayload.GetProperty("timelapse").GetBoolean() && !bambuPrintPayload.GetProperty("flow_cali").GetBoolean() && bambuPrintPayload.GetProperty("bed_leveling").GetBoolean() && !bambuPrintPayload.GetProperty("layer_inspect").GetBoolean() && bambuPrintPayload.GetProperty("vibration_cali").GetBoolean() && !bambuProjectMessage.RootElement.GetRawText().Contains("LAN-SECRET-FIXTURE", StringComparison.Ordinal),
         "Bambu C# mantém opções de AMS/calibração e nunca envia o Access Code no payload MQTT");
+    bambuMqtt.OnStartPublish = () =>
+    {
+        using var request = JsonDocument.Parse(bambuMqtt.Published[^1].Payload);
+        bambuMqtt.Emit("{\"print\":{\"command\":\"project_file\",\"sequence_id\":\"stale-id\",\"result\":\"FAIL\"}}");
+        bambuMqtt.Emit("{\"print\":{\"command\":\"project_file\",\"result\":\"FAIL\"}}");
+    };
+    var bambuUnmatchedStart = await bambuAdapter.StartPrintAsync(bambuConnection, new BambuPrintJob(
+        new BambuPrintFile(bambuFilePath, "peca teste.3mf", "3mf"), Title: "Peça sem ACK correlacionado"));
+    Check(bambuUnmatchedStart is { Success: true, Started: false, StartConfirmation: "unconfirmed" },
+        "Bambu mantém início incerto para FAIL antigo ou sem sequence_id correspondente");
+
+    bambuMqtt.OnStartPublish = () =>
+    {
+        using var request = JsonDocument.Parse(bambuMqtt.Published[^1].Payload);
+        var sequenceId = request.RootElement.GetProperty("print").GetProperty("sequence_id").GetString();
+        bambuMqtt.Emit($"{{\"print\":{{\"command\":\"project_file\",\"sequence_id\":\"{sequenceId}\",\"result\":\"FAIL\"}}}}");
+    };
+    var bambuExplicitStartFailure = string.Empty;
+    try
+    {
+        await bambuAdapter.StartPrintAsync(bambuConnection, new BambuPrintJob(
+            new BambuPrintFile(bambuFilePath, "peca teste.3mf", "3mf"), Title: "Peça de teste"));
+    }
+    catch (InvalidOperationException error) { bambuExplicitStartFailure = error.Message; }
+    Check(bambuExplicitStartFailure.Contains("Bambu rejeitou", StringComparison.Ordinal),
+        "Bambu só transforma FAIL de project_file com sequence_id correspondente em falha explícita");
     await bambuAdapter.DisconnectAsync(bambuConnection);
     Check(!bambuConnection.Connected && !bambuMqtt.IsConnected && bambuMqtt.Disposed,
         "Bambu C# remove o listener e fecha a sessão MQTT ao desconectar");
@@ -1156,8 +2080,9 @@ try
     var octoHandler = new PrinterAdapterHttpHandler(request => request.Uri.AbsolutePath switch
     {
         "/api/version" => JsonResponse("{\"api\":\"1.1\"}"),
-        "/api/job" when request.Method == HttpMethod.Get => JsonResponse("{\"state\":{\"text\":\"Printing\"},\"progress\":{\"completion\":57.5,\"printTimeLeft\":90,\"printTime\":30},\"job\":{\"file\":{\"name\":\"fila test.gcode\"},\"filamentUsed\":12,\"filamentUsedMm\":1200}}"),
+        "/api/job" when request.Method == HttpMethod.Get => JsonResponse("{\"state\":\"Printing\",\"progress\":{\"completion\":57.5,\"printTimeLeft\":90,\"printTime\":30},\"job\":{\"file\":{\"name\":\"fila test.gcode\"},\"filamentUsed\":12,\"filamentUsedMm\":1200}}"),
         "/api/printer" => JsonResponse("{\"temperature\":{\"tool0\":{\"actual\":210,\"target\":220},\"bed\":{\"actual\":60,\"target\":65}}}"),
+        "/api/files/local" => JsonResponse("{\"effectivePrint\":true}"),
         _ => JsonResponse("{\"ok\":true}")
     });
     using (var octoAdapterHttp = new HttpClient(octoHandler))
@@ -1168,15 +2093,50 @@ try
         Check(octoConnection.Connected && octoConnection.VersionOrInfo.GetProperty("api").GetString() == "1.1" && octoHandler.Requests.Last().GetHeader("X-Api-Key") == "octo-test-key", "OctoPrint C# conecta pela rota e API Key atuais");
         var octoStatus = await octo.GetStatusAsync(octoConnection);
         Check(octoStatus.State == "Printing" && octoStatus.Progress == 57.5 && octoStatus.RemainingMinutes == 2 && octoStatus.NozzleTemperature == 210 && octoStatus.File == "fila test.gcode", "OctoPrint C# normaliza status, progresso, temperatura e arquivo");
-        await octo.StartPrintAsync(octoConnection, gcodePath);
+        var octoStart = await octo.StartPrintAsync(octoConnection, gcodePath);
         var octoUpload = octoHandler.Requests.Last();
-        Check(octoUpload.Method == HttpMethod.Post && octoUpload.Uri.AbsolutePath == "/api/files/local" && octoUpload.GetHeader("X-Api-Key") == "octo-test-key" && octoUpload.Body.Contains("select", StringComparison.Ordinal) && octoUpload.Body.Contains("print", StringComparison.Ordinal) && octoUpload.Body.Contains("M104 S210", StringComparison.Ordinal), "OctoPrint C# envia G-code e flags select/print com autenticação");
+        Check(!octoStart.Started && octoStart.StartConfirmation == "unconfirmed" && octoUpload.Method == HttpMethod.Post && octoUpload.Uri.AbsolutePath == "/api/files/local" && octoUpload.GetHeader("X-Api-Key") == "octo-test-key" && octoUpload.Body.Contains("select", StringComparison.Ordinal) && octoUpload.Body.Contains("print", StringComparison.Ordinal) && octoUpload.Body.Contains("M104 S210", StringComparison.Ordinal), "OctoPrint envia G-code sem tratar effectivePrint como confirmação física");
         await octo.PauseAsync(octoConnection);
         Check(octoHandler.Requests.Last() is { Method: var pauseMethod, Uri.AbsolutePath: "/api/job" } && pauseMethod == HttpMethod.Post && octoHandler.Requests.Last().Body.Contains("\"action\":\"pause\"", StringComparison.Ordinal), "OctoPrint C# pausa com payload compatível");
         await octo.ResumeAsync(octoConnection);
         Check(octoHandler.Requests.Last().Body.Contains("\"action\":\"resume\"", StringComparison.Ordinal), "OctoPrint C# retoma com payload compatível");
         await octo.CancelAsync(octoConnection);
         Check(octoHandler.Requests.Last().Body.Contains("\"command\":\"cancel\"", StringComparison.Ordinal), "OctoPrint C# cancela com payload compatível");
+    }
+
+    foreach (var octoBody in new[] { "{\"effectivePrint\":false}", "{}" })
+    {
+        var unconfirmedHandler = new PrinterAdapterHttpHandler(request => request.Uri.AbsolutePath == "/api/version" ? JsonResponse("{}") : JsonResponse(octoBody));
+        using var unconfirmedHttp = new HttpClient(unconfirmedHandler);
+        using var unconfirmedOcto = new HttpPrinterAdapterService(unconfirmedHttp);
+        var connection = await unconfirmedOcto.ConnectAsync(new NetworkPrinterDescriptor("octoprint", "192.168.2.20"));
+        var result = await unconfirmedOcto.StartPrintAsync(connection, gcodePath);
+        Check(!result.Started && result.StartConfirmation == "unconfirmed" && unconfirmedHandler.Requests.Count == 2,
+            "OctoPrint nao confirma impressao quando effectivePrint e falso ou ausente e nao repete upload");
+    }
+
+    foreach (var protocol in new[] { "octoprint", "moonraker", "prusalink" })
+    {
+        foreach (var failure in new[] { "disconnect", "cancelled", "server-error", "timeout-status", "invalid-json" })
+        {
+            var transportHandler = new PrinterAdapterHttpHandler(request => request.Method == HttpMethod.Get
+                ? JsonResponse("{}")
+                : failure switch
+                {
+                    "disconnect" => throw new HttpRequestException("response lost after upload"),
+                    "cancelled" => throw new OperationCanceledException("cancelled after upload"),
+                    "server-error" => new HttpResponseMessage(HttpStatusCode.InternalServerError),
+                    "timeout-status" => new HttpResponseMessage(HttpStatusCode.RequestTimeout),
+                    _ => JsonResponse("{invalid")
+                });
+            using var transportHttp = new HttpClient(transportHandler);
+            using var transportAdapter = new HttpPrinterAdapterService(transportHttp);
+            var connection = await transportAdapter.ConnectAsync(new NetworkPrinterDescriptor(protocol, "192.168.2.20"));
+            var result = await transportAdapter.StartPrintAsync(connection, gcodePath);
+            Check(result.Success && !result.Started && result.StartConfirmation == "unconfirmed" &&
+                transportHandler.Requests.Count(request => request.Method != HttpMethod.Get) == 1,
+                $"{protocol} preserva inicio incerto apos {failure} sem repetir ordem fisica");
+        }
     }
 
     var moonHandler = new PrinterAdapterHttpHandler(request => request.Uri.AbsolutePath switch
@@ -1190,18 +2150,86 @@ try
     {
         var moonConnection = await moon.ConnectAsync(new NetworkPrinterDescriptor("moonraker", "192.168.2.21"),
             new Dictionary<string, string?> { ["apiKey"] = "moon-test-key" });
-        Check(moonHandler.Requests.Last().Uri.AbsolutePath == "/server/info" && moonHandler.Requests.Last().GetHeader("Authorization") == "Bearer moon-test-key", "Moonraker C# conecta com bearer token pela rota atual");
+        Check(moonHandler.Requests.Last().Uri.AbsolutePath == "/server/info" && moonHandler.Requests.Last().GetHeader("X-Api-Key") == "moon-test-key" && moonHandler.Requests.Last().GetHeader("Authorization") is null, "Moonraker C# conecta com chave comum em X-Api-Key");
         var moonStatus = await moon.GetStatusAsync(moonConnection);
-        Check(moonStatus.State == "printing" && moonStatus.Progress == 42 && moonStatus.ActualPrintSeconds == 123 && moonStatus.ActualFilamentGrams == 2.5 && moonStatus.BedTargetTemperature == 65, "Moonraker C# normaliza status e métricas atuais");
-        await moon.StartPrintAsync(moonConnection, gcodePath, checksum: "sha256-fixture");
+        Check(moonStatus.State == "printing" && moonStatus.Progress == 42 && moonStatus.ActualPrintSeconds == 123 && moonStatus.ActualFilamentGrams is null && moonStatus.ActualFilamentMillimeters == 2.5 && moonStatus.BedTargetTemperature == 65, "Moonraker preserva filament_used em milimetros sem inventar gramas");
+        var moonStart = await moon.StartPrintAsync(moonConnection, gcodePath, checksum: "sha256-fixture");
+        Check(!moonStart.Started && moonStart.StartConfirmation == "unconfirmed", "Moonraker nao confirma inicio quando resposta de upload nao informa print_started");
         var moonUpload = moonHandler.Requests.Last();
-        Check(moonUpload.Uri.AbsolutePath == "/server/files/upload" && moonUpload.GetHeader("Authorization") == "Bearer moon-test-key" && moonUpload.Body.Contains("checksum", StringComparison.Ordinal) && moonUpload.Body.Contains("sha256-fixture", StringComparison.Ordinal) && moonUpload.Body.Contains("M104 S210", StringComparison.Ordinal), "Moonraker C# envia arquivo, checksum e token no contrato atual");
+        Check(moonUpload.Uri.AbsolutePath == "/server/files/upload" && moonUpload.GetHeader("X-Api-Key") == "moon-test-key" && moonUpload.GetHeader("Authorization") is null && moonUpload.Body.Contains("checksum", StringComparison.Ordinal) && moonUpload.Body.Contains("sha256-fixture", StringComparison.Ordinal) && moonUpload.Body.Contains("M104 S210", StringComparison.Ordinal), "Moonraker C# envia arquivo e checksum com X-Api-Key");
+        Check(!moonUpload.Body.Contains("name=path", StringComparison.Ordinal) && !moonUpload.Body.Contains("name=\"path\"", StringComparison.Ordinal) &&
+            moonUpload.Body.Contains("filename=\"fila test.gcode\"", StringComparison.Ordinal) &&
+            moonUpload.Body.Contains("name=root\r\n\r\ngcodes\r\n", StringComparison.Ordinal) &&
+            moonUpload.Body.Contains("name=print\r\n\r\ntrue\r\n", StringComparison.Ordinal),
+            "Moonraker C# envia nome no arquivo e imprime na raiz gcodes sem criar pasta com nome do arquivo");
         await moon.PauseAsync(moonConnection);
         Check(moonHandler.Requests.Last().Uri.AbsolutePath == "/printer/print/pause" && moonHandler.Requests.Last().Method == HttpMethod.Post, "Moonraker C# envia comando de pausa atual");
         await moon.ResumeAsync(moonConnection);
         Check(moonHandler.Requests.Last().Uri.AbsolutePath == "/printer/print/resume", "Moonraker C# envia comando de retomada atual");
         await moon.CancelAsync(moonConnection);
         Check(moonHandler.Requests.Last().Uri.AbsolutePath == "/printer/print/cancel", "Moonraker C# envia comando de cancelamento atual");
+        Check(moonHandler.Requests.Count == 6 && moonHandler.Requests.All(request =>
+            request.GetHeader("X-Api-Key") == "moon-test-key" && request.GetHeader("Authorization") is null),
+            "Moonraker C# usa API key na conexao, status, upload e controles sem repetir requisicoes");
+
+        const string moonJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJNb29ucmFrZXIiLCJ0b2tlbl90eXBlIjoiYXV0aCJ9.Zml4dHVyZS1zaWduYXR1cmU";
+        var jwtRequestOffset = moonHandler.Requests.Count;
+        var moonJwtConnection = await moon.ConnectAsync(new NetworkPrinterDescriptor("moonraker", "192.168.2.21"),
+            new Dictionary<string, string?> { ["apiKey"] = moonJwt });
+        await moon.GetStatusAsync(moonJwtConnection);
+        await moon.StartPrintAsync(moonJwtConnection, gcodePath);
+        await moon.PauseAsync(moonJwtConnection);
+        await moon.ResumeAsync(moonJwtConnection);
+        await moon.CancelAsync(moonJwtConnection);
+        var jwtRequests = moonHandler.Requests.Skip(jwtRequestOffset).ToArray();
+        Check(moonJwtConnection.ApiKey == moonJwt && jwtRequests.Length == 6 && jwtRequests.All(request =>
+            request.GetHeader("Authorization") == "Bearer " + moonJwt && request.GetHeader("X-Api-Key") is null),
+            "Moonraker C# preserva JWT armazenado como Bearer na conexao, status, upload e controles sem reenvio");
+
+        foreach (var dottedKey in new[] { "moon.test.key", "eyJbroken.payload.signature" })
+        {
+            var keyConnection = await moon.ConnectAsync(new NetworkPrinterDescriptor("moonraker", "192.168.2.21"),
+                new Dictionary<string, string?> { ["apiKey"] = dottedKey });
+            await moon.PauseAsync(keyConnection);
+            Check(moonHandler.Requests.Last().GetHeader("X-Api-Key") == dottedKey &&
+                moonHandler.Requests.Last().GetHeader("Authorization") is null,
+                "Moonraker C# nao confunde chave com pontos ou prefixo JWT invalido com token Bearer");
+        }
+    }
+
+    foreach (var moonCredential in new[] { "moon-test-key", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJNb29ucmFrZXIiLCJ0b2tlbl90eXBlIjoiYXV0aCJ9.Zml4dHVyZS1zaWduYXR1cmU" })
+    {
+        var moonRejectedHandler = new PrinterAdapterHttpHandler(request => request.Uri.AbsolutePath == "/server/info"
+            ? JsonResponse("{\"result\":{\"hostname\":\"Klipper-Lab\"}}")
+            : new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        using var moonRejectedHttp = new HttpClient(moonRejectedHandler);
+        using var moonRejected = new HttpPrinterAdapterService(moonRejectedHttp);
+        var connection = await moonRejected.ConnectAsync(new NetworkPrinterDescriptor("moonraker", "192.168.2.21"),
+            new Dictionary<string, string?> { ["apiKey"] = moonCredential });
+        var rejected = false;
+        try { await moonRejected.StartPrintAsync(connection, gcodePath); }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Unauthorized) { rejected = true; }
+        Check(rejected && moonRejectedHandler.Requests.Count == 2 &&
+            moonRejectedHandler.Requests.Count(request => request.Uri.AbsolutePath == "/server/files/upload") == 1,
+            "Moonraker C# nao reenvia upload nem alterna autenticacao apos HTTP 401 com chave ou JWT");
+    }
+
+    foreach (var (body, expectedStarted) in new[]
+    {
+        ("{\"print_started\":true,\"print_queued\":false}", true),
+        ("{\"print_started\":false,\"print_queued\":true}", false),
+        ("{\"print_started\":false,\"print_queued\":false}", false)
+    })
+    {
+        var responseHandler = new PrinterAdapterHttpHandler(request => request.Uri.AbsolutePath == "/server/info"
+            ? JsonResponse("{\"result\":{}}") : JsonResponse(body));
+        using var responseHttp = new HttpClient(responseHandler);
+        using var responseAdapter = new HttpPrinterAdapterService(responseHttp);
+        var connection = await responseAdapter.ConnectAsync(new NetworkPrinterDescriptor("moonraker", "192.168.2.21"));
+        var result = await responseAdapter.StartPrintAsync(connection, gcodePath);
+        Check(result.Started == expectedStarted && result.StartConfirmation == (expectedStarted ? null : "unconfirmed") &&
+            responseHandler.Requests.Count(request => request.Uri.AbsolutePath == "/server/files/upload") == 1,
+            "Moonraker distingue inicio confirmado de fila ou upload sem inicio, sem reenviar");
     }
 
     var prusaHandler = new PrinterAdapterHttpHandler(request => request.Uri.AbsolutePath switch
@@ -1220,9 +2248,9 @@ try
         Check(prusaHandler.Requests.Last().Uri.AbsolutePath == "/api/version" && prusaHandler.Requests.Last().GetHeader("Authorization") == prusaAuth, "PrusaLink C# conecta com Basic Auth atual");
         var prusaStatus = await prusa.GetStatusAsync(prusaConnection);
         Check(prusaStatus.State == "PRINTING" && prusaStatus.Progress == 45 && prusaStatus.RemainingMinutes == 2 && prusaStatus.NozzleTemperature == 210 && prusaStatus.File == "fila test.gcode", "PrusaLink C# normaliza status, tempo, temperatura e job");
-        await prusa.StartPrintAsync(prusaConnection, gcodePath);
+        var prusaStart = await prusa.StartPrintAsync(prusaConnection, gcodePath);
         var prusaUpload = prusaHandler.Requests.Last();
-        Check(prusaUpload.Method == HttpMethod.Put && prusaUpload.Uri.AbsolutePath == "/api/v1/files/local/fila%20test.gcode" && prusaUpload.GetHeader("Authorization") == prusaAuth && prusaUpload.GetHeader("Print-After-Upload") == "?1" && prusaUpload.Body.Contains("M104 S210", StringComparison.Ordinal), "PrusaLink C# envia bytes no caminho codificado com impressão automática");
+        Check(!prusaStart.Started && prusaStart.StartConfirmation == "unconfirmed" && prusaUpload.Method == HttpMethod.Put && prusaUpload.Uri.AbsolutePath == "/api/v1/files/local/fila%20test.gcode" && prusaUpload.GetHeader("Authorization") == prusaAuth && prusaUpload.GetHeader("Print-After-Upload") == "?1" && prusaUpload.Body.Contains("M104 S210", StringComparison.Ordinal), "PrusaLink envia arquivo sem afirmar inicio nao confirmado");
         await prusa.PauseAsync(prusaConnection);
         Check(prusaHandler.Requests.Last() is { Method: var prusaPauseMethod, Uri.AbsolutePath: "/api/v1/job/72/pause" } && prusaPauseMethod == HttpMethod.Put, "PrusaLink C# pausa pelo job ativo autenticado");
         await prusa.ResumeAsync(prusaConnection);
@@ -1321,6 +2349,202 @@ try
             "startup C# limpa somente credencial recusada e retorna ao estado de pareamento sem chamar outras rotas");
     }
 
+    var missingRouteDirectory = Path.Combine(tempRoot, "startup-missing-route");
+    var missingRouteStore = new AgentCredentialStore(missingRouteDirectory, protector);
+    await missingRouteStore.SaveAsync(credentials);
+    using var missingRoutePrinterStore = new AgentPrinterCredentialStore(missingRouteDirectory, protector, credentialUser);
+    var missingRouteHandler = new PrinterAdapterHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound)
+    {
+        Content = new StringContent("not found", Encoding.UTF8, "text/plain")
+    });
+    using (var missingRouteHttp = new HttpClient(missingRouteHandler))
+    using (var missingRouteCloud = new AgentCloudClient(new Uri("https://api.example.test"), missingRouteHttp))
+    {
+        await using var missingRouteManager = new AgentPrinterConnectionManager(missingRouteCloud, missingRoutePrinterStore);
+        var missingRouteStartup = new AgentRuntimeStartupService(missingRouteCloud, missingRouteStore, missingRouteManager,
+            "PC-TESTE", "win32", "x64", "0.1.25");
+        try { await missingRouteStartup.InitializeAsync(); }
+        catch (AgentApiException error) when (error.StatusCode == HttpStatusCode.NotFound) { }
+        Check(await missingRouteStore.LoadAsync() == credentials,
+            "startup preserva credencial quando proxy ou rota responde 404 generico");
+    }
+
+    var moonMonitorDirectory = Path.Combine(tempRoot, "moonraker-monitors");
+    var moonMonitorDatabase = Path.Combine(moonMonitorDirectory, "operations.sqlite");
+    using (var moonOperations = new AgentLocalOperationsStore(moonMonitorDatabase))
+    using (var moonCredentials = new AgentPrinterCredentialStore(moonMonitorDirectory, protector, credentialUser))
+    {
+        var moonPrinter = new AgentPrinterDescriptor("moonraker", "network", Ip: "192.168.2.71", Port: 7125);
+        await moonCredentials.SaveAsync(moonPrinter.CredentialIdentity, new Dictionary<string, string?> { ["apiKey"] = "MOON-FIXTURE" });
+        var moonBytes = Encoding.UTF8.GetBytes("; moon monitor fixture\nG1 X1\n");
+        var moonHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(moonBytes)).ToLowerInvariant();
+        var moonHistory = "[]";
+        var moonHistoryById = "{}";
+        var moonHistoryStatus = HttpStatusCode.OK;
+        var historyReads = 0;
+        var blockMoonHistoryRequest = 0;
+        var moonHistoryBlockTimedOut = 0;
+        var moonHistoryRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseMoonHistoryRequest = new ManualResetEventSlim();
+        var remoteNames = new List<string>();
+        var moonCloudHandler = new PrinterAdapterHttpHandler(request => request.Uri.AbsolutePath == "/api/agents/print-file"
+            ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(moonBytes) }
+            : JsonResponse("{\"ok\":true}"));
+        var moonDeviceHandler = new PrinterAdapterHttpHandler(request =>
+        {
+            if (request.Uri.AbsolutePath == "/server/info") return JsonResponse("{\"result\":{}}");
+            if (request.Uri.AbsolutePath == "/server/files/upload")
+            {
+                var disposition = request.Body.Split("\r\n").First(line => line.Contains("filename=", StringComparison.Ordinal));
+                remoteNames.Add(disposition[(disposition.IndexOf("filename=", StringComparison.Ordinal) + 9)..].Split(';')[0].Trim().Trim('"'));
+                return JsonResponse("{\"print_started\":true}");
+            }
+            if (request.Uri.AbsolutePath.StartsWith("/server/history/", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref historyReads);
+                if (Interlocked.Exchange(ref blockMoonHistoryRequest, 0) == 1)
+                {
+                    moonHistoryRequestStarted.TrySetResult();
+                    if (!releaseMoonHistoryRequest.Wait(TimeSpan.FromSeconds(10)))
+                        Interlocked.Exchange(ref moonHistoryBlockTimedOut, 1);
+                }
+                if (moonHistoryStatus != HttpStatusCode.OK) return new HttpResponseMessage(moonHistoryStatus);
+                if (request.Uri.AbsolutePath == "/server/history/job") return JsonResponse("{\"result\":{\"job\":" + moonHistoryById + "}}");
+                using var rows = JsonDocument.Parse(moonHistory);
+                return JsonResponse("{\"result\":{\"count\":" + rows.RootElement.GetArrayLength() + ",\"jobs\":" + moonHistory + "}}");
+            }
+            return JsonResponse("{\"result\":{\"status\":{\"print_stats\":{\"state\":\"complete\",\"filename\":\"source.gcode\",\"print_duration\":999,\"filament_used\":999}}}}");
+        });
+        using var moonApiHttp = new HttpClient(moonCloudHandler);
+        using var moonCloud = new AgentCloudClient(new Uri("https://api.example.test"), moonApiHttp);
+        using var moonDeviceHttp = new HttpClient(moonDeviceHandler);
+        await using var moonManager = new AgentPrinterConnectionManager(moonCloud, moonCredentials, http: new HttpPrinterAdapterService(moonDeviceHttp));
+        var moonFiles = new AgentPrintFileCache(moonCloud, Path.Combine(moonMonitorDirectory, "cache"));
+        using var moonCommands = new AgentPrinterCommandHandler(moonCloud, moonOperations, moonManager, moonFiles);
+        async Task<AgentProductionJobMonitor> StartMoonCommand(string id, string job)
+        {
+            var command = JsonSerializer.SerializeToElement(new { command = new { id, type = "start_print", payload = new
+            {
+                printJobId = job, agentPrinterId = "moon-printer", printer = moonPrinter, job = new { id = job, validationStatus = "validated", printFile = new
+                { name = "source.gcode", format = "gcode", storageKey = "fixture/moon", hash = moonHash, sizeBytes = moonBytes.Length } }
+            } } });
+            await moonCommands.TryDispatchPendingAsync(credentials, command);
+            return moonOperations.ListPendingProductionJobMonitors().Single(item => item.PrintJobId == job);
+        }
+        string HistoryJob(string id, string file, string state = "completed") => JsonSerializer.Serialize(new
+        { job_id = id, filename = file, status = state, start_time = 100d, end_time = state == "in_progress" ? (double?)null : 130d, print_duration = 30d, filament_used = 12.5d });
+        async Task WaitForMoon(Func<bool> predicate)
+        {
+            for (var attempt = 0; attempt < 200 && !predicate(); attempt++) await Task.Delay(10);
+            Check(predicate(), "fixture Moonraker alcanca condicao de polling esperada");
+        }
+        ProductionJobMonitorService MoonMonitor(AgentLocalOperationsStore state) => new(moonCloud, state, moonManager, moonFiles,
+            pollInterval: TimeSpan.FromMilliseconds(20), stablePollInterval: TimeSpan.FromMilliseconds(20), maxPolls: 2, retryInterval: TimeSpan.FromMilliseconds(20));
+        var firstMoon = await StartMoonCommand("moon-attempt-1", "moon-job");
+        var secondMoon = await StartMoonCommand("moon-attempt-2", "moon-job");
+        Check(remoteNames.Count == 2 && remoteNames[0] != remoteNames[1] && remoteNames.All(name => name.EndsWith(".gcode", StringComparison.Ordinal)) &&
+            secondMoon.MoonrakerFileName == remoteNames[1], "Moonraker usa nome remoto exclusivo por tentativa e persiste antes de iniciar monitor");
+        await moonCommands.TryDispatchPendingAsync(credentials, JsonSerializer.SerializeToElement(new { command = new { id = "moon-attempt-2", type = "start_print" } }));
+        Check(remoteNames.Count == 2, "Moonraker deduplica comando sem reenviar upload fisico");
+        var pinPath = Path.Combine(moonMonitorDirectory, "cache", moonHash + ".gcode.pin");
+        async Task AssertMoonPending(string history, string reason, HttpStatusCode status = HttpStatusCode.OK)
+        {
+            moonHistory = history;
+            moonHistoryStatus = status;
+            var readOffset = Volatile.Read(ref historyReads);
+            var service = MoonMonitor(moonOperations);
+            using var cancel = new CancellationTokenSource();
+            service.Start(credentials, secondMoon, cancel.Token);
+            await WaitForMoon(() => Volatile.Read(ref historyReads) > readOffset || !moonOperations.ListPendingProductionJobMonitors().Any());
+            cancel.Cancel();
+            await service.StopAsync();
+            Check(moonOperations.ListPendingProductionJobMonitors().Any(item => item.PrintJobId == "moon-job") && File.Exists(pinPath) &&
+                !moonCloudHandler.Requests.Any(request => request.Uri.AbsolutePath.EndsWith("/metrics", StringComparison.Ordinal)), reason);
+        }
+        await AssertMoonPending("[" + HistoryJob("old", "source.gcode") + "]", "Moonraker ignora terminal anterior sem liberar pin ou emitir metricas");
+        await AssertMoonPending("[" + HistoryJob("a", secondMoon.MoonrakerFileName!) + "," + HistoryJob("b", secondMoon.MoonrakerFileName!) + "]", "Moonraker preserva pendencia quando dois jobs correspondem ao mesmo nome remoto");
+        await AssertMoonPending("[]", "Moonraker preserva pendencia sem candidato no historico");
+        await AssertMoonPending("[{\"filename\":\"" + secondMoon.MoonrakerFileName + "\",\"status\":\"completed\"}]", "Moonraker rejeita historico sem identidade obrigatoria");
+        await AssertMoonPending("[]", "Moonraker nao conclui quando History API retorna 404", HttpStatusCode.NotFound);
+        moonHistoryStatus = HttpStatusCode.OK;
+        moonHistory = "[" + HistoryJob("quick-job", secondMoon.MoonrakerFileName!) + "]";
+        moonHistoryById = HistoryJob("quick-job", secondMoon.MoonrakerFileName!);
+        var quickMonitor = MoonMonitor(moonOperations);
+        using (var quickCancel = new CancellationTokenSource())
+        {
+            quickMonitor.Start(credentials, secondMoon, quickCancel.Token);
+            await WaitForMoon(() => !moonOperations.ListPendingProductionJobMonitors().Any(item => item.PrintJobId == "moon-job"));
+            quickCancel.Cancel();
+            await quickMonitor.StopAsync();
+        }
+        var quickMetric = moonCloudHandler.Requests.Single(request => request.Uri.AbsolutePath.EndsWith("/moon-job/metrics", StringComparison.Ordinal));
+        Check(!File.Exists(pinPath) && quickMetric.Body.Contains("\"commandId\":\"" + secondMoon.CommandId + "\"", StringComparison.Ordinal) &&
+            quickMetric.Body.Contains("\"actualPrintSeconds\":30", StringComparison.Ordinal) &&
+            quickMetric.Body.Contains("\"actualFilamentMillimeters\":12.5", StringComparison.Ordinal) && !quickMetric.Body.Contains("999", StringComparison.Ordinal),
+            "Moonraker conclui job rapido pelo historico correlacionado usando metricas da execucao correta");
+        var shutdownMoon = await StartMoonCommand("moon-shutdown", "moon-shutdown-job");
+        moonHistory = "[" + HistoryJob("shutdown-history", shutdownMoon.MoonrakerFileName!, "klippy_shutdown") + "]";
+        moonHistoryById = HistoryJob("shutdown-history", shutdownMoon.MoonrakerFileName!, "klippy_shutdown");
+        var shutdownMonitor = MoonMonitor(moonOperations);
+        using (var shutdownCancel = new CancellationTokenSource())
+        {
+            shutdownMonitor.Start(credentials, shutdownMoon, shutdownCancel.Token);
+            await WaitForMoon(() => !moonOperations.ListPendingProductionJobMonitors().Any(item => item.PrintJobId == "moon-shutdown-job"));
+            shutdownCancel.Cancel();
+            await shutdownMonitor.StopAsync();
+        }
+        var shutdownMetric = moonCloudHandler.Requests.Single(request => request.Uri.AbsolutePath.EndsWith("/moon-shutdown-job/metrics", StringComparison.Ordinal));
+        Check(shutdownMetric.Body.Contains("\"status\":\"failed\"", StringComparison.Ordinal),
+            "Moonraker conclui estado terminal klippy_shutdown como falha");
+        var restartMoon = await StartMoonCommand("moon-restart", "moon-restart-job");
+        moonHistory = "[" + HistoryJob("persisted-history", restartMoon.MoonrakerFileName!, "in_progress") + "]";
+        moonHistoryById = HistoryJob("persisted-history", restartMoon.MoonrakerFileName!, "in_progress");
+        var beforeRestart = MoonMonitor(moonOperations);
+        using (var cancel = new CancellationTokenSource())
+        {
+            Interlocked.Exchange(ref blockMoonHistoryRequest, 1);
+            beforeRestart.Start(credentials, restartMoon, cancel.Token);
+            await moonHistoryRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var pauseDuringHistory = moonManager.PauseAsync(credentials, moonPrinter);
+            var pauseCompletedWithoutHistoryLock = await Task.WhenAny(pauseDuringHistory, Task.Delay(250)) == pauseDuringHistory;
+            var historyWasStillBlocked = Volatile.Read(ref moonHistoryBlockTimedOut) == 0;
+            releaseMoonHistoryRequest.Set();
+            await pauseDuringHistory;
+            Check(historyWasStillBlocked && pauseCompletedWithoutHistoryLock,
+                "Moonraker permite comando de pausa enquanto consulta o historico paginado");
+            await WaitForMoon(() => moonOperations.ListPendingProductionJobMonitors().Single().MoonrakerHistoryJobId == "persisted-history");
+            cancel.Cancel();
+            await beforeRestart.StopAsync();
+        }
+        using (var reopened = new AgentLocalOperationsStore(moonMonitorDatabase))
+        {
+            Check(reopened.ListPendingProductionJobMonitors().Single().MoonrakerHistoryJobId == "persisted-history", "Moonraker persiste history job_id em SQLite para retomada");
+            moonHistoryById = HistoryJob("persisted-history", restartMoon.MoonrakerFileName!);
+            moonHistory = "[" + HistoryJob("unrelated", "another.gcode") + "]";
+            var afterRestart = MoonMonitor(reopened);
+            using var cancel = new CancellationTokenSource();
+            afterRestart.StartPending(credentials, cancel.Token);
+            await WaitForMoon(() => !reopened.ListPendingProductionJobMonitors().Any());
+            cancel.Cancel();
+            await afterRestart.StopAsync();
+            Check(moonDeviceHandler.Requests.Any(request => request.Uri.AbsolutePath == "/server/history/job" && request.Uri.Query.Contains("persisted-history", StringComparison.Ordinal)) && remoteNames.Count == 4,
+                "Moonraker retoma ID persistido sem adotar outra impressao e sem reenviar comando");
+        }
+        var legacyMoon = new AgentProductionJobMonitor("moon-legacy", "legacy-command", moonPrinter, DateTimeOffset.UtcNow);
+        moonOperations.QueueProductionJobMonitor(legacyMoon);
+        var legacyService = MoonMonitor(moonOperations);
+        using (var cancel = new CancellationTokenSource())
+        {
+            legacyService.StartPending(credentials, cancel.Token);
+            await Task.Delay(60);
+            cancel.Cancel();
+            await legacyService.StopAsync();
+        }
+        Check(moonOperations.ListPendingProductionJobMonitors().Single().PrintJobId == "moon-legacy" &&
+            !moonCloudHandler.Requests.Any(request => request.Uri.AbsolutePath.EndsWith("/moon-legacy/metrics", StringComparison.Ordinal)),
+            "Moonraker legado sem nome remoto exclusivo permanece pendente sem concluir terminal anterior");
+    }
+
     var printerCommandDirectory = Path.Combine(tempRoot, "printer-commands");
     var printerCommandCredentialStore = new AgentPrinterCredentialStore(printerCommandDirectory, protector, credentialUser);
     using var printerCommandOperations = new AgentLocalOperationsStore(Path.Combine(printerCommandDirectory, "operations.sqlite"));
@@ -1332,6 +2556,26 @@ try
     var failPauseCompletion = true;
     string? pendingPrinterCommandJson = null;
     var printerCommandState = "Printing";
+    var printerCommandFileName = "fila test.gcode";
+    var printerCommandOmitFileName = false;
+    var confirmOctoPrintStart = false;
+    CancellationTokenSource? cancelOctoPrintAfterUpload = null;
+    HttpResponseMessage RespondToOctoPrintUpload(PrinterAdapterRequest request)
+    {
+        cancelOctoPrintAfterUpload?.Cancel();
+        cancelOctoPrintAfterUpload = null;
+        if (confirmOctoPrintStart)
+        {
+            const string filenameMarker = "filename=";
+            var filenameStart = request.Body.IndexOf(filenameMarker, StringComparison.Ordinal) + filenameMarker.Length;
+            var filenameEnd = request.Body.IndexOfAny([';', '\r', '\n', '"'], filenameStart);
+            if (filenameStart >= filenameMarker.Length && filenameEnd > filenameStart)
+            {
+                printerCommandFileName = request.Body[filenameStart..filenameEnd].Trim('"');
+            }
+        }
+        return JsonResponse("{\"effectivePrint\":true}");
+    }
     var printerCommandApiHandler = new PrinterAdapterHttpHandler(request =>
     {
         if (request.Uri.AbsolutePath == "/api/agents/commands/pending")
@@ -1349,8 +2593,11 @@ try
     var printerCommandDeviceHandler = new PrinterAdapterHttpHandler(request => request.Uri.AbsolutePath switch
     {
         "/api/version" => JsonResponse("{\"api\":\"1.1\"}"),
-        "/api/job" when request.Method == HttpMethod.Get => JsonResponse($"{{\"state\":{{\"text\":\"{printerCommandState}\"}},\"progress\":{{\"completion\":57.5,\"printTimeLeft\":90,\"printTime\":30}},\"job\":{{\"file\":{{\"name\":\"fila test.gcode\"}}}}}}"),
+        "/api/job" when request.Method == HttpMethod.Get => JsonResponse(printerCommandOmitFileName
+            ? $"{{\"state\":\"{printerCommandState}\",\"progress\":{{\"completion\":57.5,\"printTimeLeft\":90,\"printTime\":30}}}}"
+            : $"{{\"state\":\"{printerCommandState}\",\"progress\":{{\"completion\":57.5,\"printTimeLeft\":90,\"printTime\":30}},\"job\":{{\"file\":{{\"name\":\"{printerCommandFileName}\"}}}}}}"),
         "/api/printer" => JsonResponse("{\"temperature\":{\"tool0\":{\"actual\":210,\"target\":220},\"bed\":{\"actual\":60,\"target\":65}}}"),
+        "/api/files/local" => RespondToOctoPrintUpload(request),
         _ => JsonResponse("{\"ok\":true}")
     });
     using (var printerCommandApiHttp = new HttpClient(printerCommandApiHandler))
@@ -1369,7 +2616,8 @@ try
         await printerCommandCredentialStore.SaveAsync(resumedMonitorPrinter.CredentialIdentity,
             new Dictionary<string, string?> { ["apiKey"] = "OCTO-LOCAL-SECRET" });
         printerCommandOperations.QueueProductionJobMonitor(new AgentProductionJobMonitor(
-            "print-job-resume", "printer-resume-monitor", resumedMonitorPrinter, DateTimeOffset.UtcNow.AddMinutes(-1)));
+            "print-job-resume", "printer-resume-monitor", resumedMonitorPrinter, DateTimeOffset.UtcNow.AddMinutes(-1),
+            OctoPrintFileName: "different-octoprint-file.gcode"));
         printerCommandMonitors.StartPending(credentials);
         using var printerNetworkDiscovery = new NetworkDiscoveryService(new FakePrinterPortConnectProbe([]),
             ssdpDiscovery: _ => Task.FromResult<IReadOnlyList<BambuNetworkCandidate>>([
@@ -1381,7 +2629,9 @@ try
             new FakeMarlinFirmwareProbe((_, _) => "FIRMWARE_NAME:Marlin 2.1.2"));
         using var printerCommands = new AgentPrinterCommandHandler(printerCommandCloud, printerCommandOperations, printerCommandManager,
             printerCommandFiles, printerNetworkDiscovery, printerUsbDiscovery,
-            onPrintJobStarted: (agent, monitor, token) => printerCommandMonitors.Start(agent, monitor, token));
+            onPrintJobStarted: (agent, monitor, token) => printerCommandMonitors.Start(agent, monitor, token),
+            octoPrintStartConfirmationTimeout: TimeSpan.FromMilliseconds(30),
+            octoPrintStartConfirmationPollInterval: TimeSpan.FromMilliseconds(1));
         var printerCommandSlicing = new ProductionJobSlicingCommandHandler(printerCommandCloud, printerCommandOperations,
             new ProductionJobSlicingService(printerCommandCloud, printerCommandFiles));
         var printerCommandPolling = new AgentCommandPollingService(printerCommandCloud, printerCommandOperations,
@@ -1441,21 +2691,27 @@ try
             duplicatePause.Status == "completed" && printerCommandOperations.GetPendingCounts().Completions == 0,
             "dispatcher C# pausa, retoma e cancela com payload OctoPrint atual e nao repete comando concluido");
 
-        var startPrintJson = "{\"command\":{\"id\":\"printer-start-print\",\"type\":\"start_print\",\"payload\":{\"printJobId\":\"print-job-33\"," + octoPrinter + ",\"job\":{\"id\":\"print-job-33\",\"title\":\"fixture job\",\"validationStatus\":\"validated\",\"printFile\":{\"name\":\"fixture.gcode\",\"format\":\"gcode\",\"storageKey\":\"tenant/storage/print/33\",\"hash\":\"" + printerCommandPrintFileHash + "\",\"sizeBytes\":" + printerCommandPrintFileBytes.Length + "}}}}}";
+        var startPrintJson = "{\"command\":{\"id\":\"printer-start-print\",\"type\":\"start_print\",\"payload\":{\"agentPrinterId\":\"octo-printer\",\"printJobId\":\"print-job-33\"," + octoPrinter + ",\"job\":{\"id\":\"print-job-33\",\"title\":\"fixture job\",\"validationStatus\":\"validated\",\"printFile\":{\"name\":\"fixture.gcode\",\"format\":\"gcode\",\"storageKey\":\"tenant/storage/print/33\",\"hash\":\"" + printerCommandPrintFileHash + "\",\"sizeBytes\":" + printerCommandPrintFileBytes.Length + "}}}}}";
         var startPrint = await DispatchPrinterCommand(startPrintJson);
         var uploadedPrint = printerCommandDeviceHandler.Requests.Single(request => request.Uri.AbsolutePath == "/api/files/local" && request.Method == HttpMethod.Post);
         var downloadedPrint = printerCommandApiHandler.Requests.Single(request => request.Uri.AbsolutePath == "/api/agents/print-file");
         var cachedPrintPath = Path.Combine(printerCommandCacheDirectory, printerCommandPrintFileHash + ".gcode");
+        var octoStartResultJson = startPrint.Result?.GetRawText() ?? "missing";
         Check(startPrint.Result!.Value.GetProperty("success").GetBoolean() &&
-            startPrint.Result.Value.GetProperty("result").GetProperty("started").GetBoolean() &&
-            uploadedPrint.Body.Contains("G28", StringComparison.Ordinal) && uploadedPrint.Body.Contains("fixture.gcode", StringComparison.Ordinal) &&
+            startPrint.Result.Value.GetProperty("result").GetProperty("startConfirmation").GetString() == "unconfirmed" &&
+            uploadedPrint.Body.Contains("G28", StringComparison.Ordinal) && uploadedPrint.Body.Contains("filename=pf-", StringComparison.Ordinal) &&
             uploadedPrint.GetHeader("X-Api-Key") == "OCTO-LOCAL-SECRET",
-            "dispatcher C# inicia impressao OctoPrint so com Production Job validado, arquivo local e API Key salva");
+            $"dispatcher C# inicia impressao OctoPrint so com Production Job validado, arquivo local e API Key salva (result={octoStartResultJson}; remoteFile={uploadedPrint.Body.Contains("filename=pf-", StringComparison.Ordinal)})");
         Check(downloadedPrint.GetHeader("x-agent-id") == credentials.AgentId && downloadedPrint.GetHeader("x-agent-secret") == credentials.AgentSecret &&
             downloadedPrint.Uri.Query.Contains("tenant%2Fstorage%2Fprint%2F33", StringComparison.OrdinalIgnoreCase) &&
             File.Exists(cachedPrintPath) && File.Exists(cachedPrintPath + ".pin") &&
-            printerCommandOperations.ListPendingProductionJobMonitors().Any(monitor => monitor.PrintJobId == "print-job-33"),
-            "start_print C# mantém o arquivo pinado e persiste o monitor apos iniciar a impressao");
+            !printerCommandOperations.ListPendingProductionJobMonitors().Any(monitor => monitor.PrintJobId == "print-job-33"),
+            "start_print incerto mantém arquivo pinado sem criar monitor que conclua trabalho anterior");
+        var verifiedOctoPrintFileName = startPrint.Result!.Value.GetProperty("result").GetProperty("file").GetString();
+        var verifiedMonitor = new AgentProductionJobMonitor("print-job-33", "printer-start-print", resumedMonitorPrinter, DateTimeOffset.UtcNow,
+            OctoPrintFileName: verifiedOctoPrintFileName);
+        printerCommandOperations.QueueProductionJobMonitor(verifiedMonitor);
+        printerCommandMonitors.Start(credentials, verifiedMonitor);
         var duplicateStartPrint = await DispatchPrinterCommand(startPrintJson);
         Check(duplicateStartPrint.Status == "completed" &&
             printerCommandDeviceHandler.Requests.Count(request => request.Uri.AbsolutePath == "/api/files/local") == 1 &&
@@ -1468,7 +2724,122 @@ try
             printerCommandDeviceHandler.Requests.Count(request => request.Uri.AbsolutePath == "/api/files/local") == 1,
             "start_print C# rejeita receita nao validada antes de qualquer envio a impressora");
 
+        confirmOctoPrintStart = true;
+        var correlatedStartJson = startPrintJson.Replace("printer-start-print", "printer-start-correlated", StringComparison.Ordinal)
+            .Replace("print-job-33", "print-job-34", StringComparison.Ordinal);
+        using (var correlatedStartDocument = JsonDocument.Parse(correlatedStartJson))
+        using (var correlatedStartCommands = new AgentPrinterCommandHandler(printerCommandCloud, printerCommandOperations,
+            printerCommandManager, printerCommandFiles, octoPrintStartConfirmationTimeout: TimeSpan.FromSeconds(1),
+            octoPrintStartConfirmationPollInterval: TimeSpan.FromMilliseconds(1)))
+        {
+            var correlatedStart = await correlatedStartCommands.TryDispatchPendingAsync(credentials, correlatedStartDocument.RootElement);
+            var correlatedUpload = printerCommandDeviceHandler.Requests.Last(request => request.Uri.AbsolutePath == "/api/files/local");
+            var correlatedResultJson = correlatedStart.Result?.GetRawText() ?? "missing";
+            var correlatedFileName = correlatedStart.Result!.Value.GetProperty("result").GetProperty("file").GetString();
+            var correlatedStatus = (HttpPrinterStatus)await printerCommandManager.GetStatusAsync(credentials, resumedMonitorPrinter);
+            Check(correlatedStart.Result!.Value.GetProperty("success").GetBoolean() &&
+                correlatedStart.Result.Value.GetProperty("result").GetProperty("started").GetBoolean() &&
+                correlatedUpload.Body.Contains("filename=pf-", StringComparison.Ordinal) &&
+                printerCommandOperations.ListPendingProductionJobMonitors().Any(monitor => monitor.PrintJobId == "print-job-34" &&
+                    monitor.OctoPrintFileName == correlatedFileName),
+                $"OctoPrint confirma o inicio por arquivo remoto exclusivo e estado ativo correspondente (result={correlatedResultJson}; state={correlatedStatus.State}; file={correlatedStatus.File})");
+            printerCommandOperations.AcknowledgeProductionJobMonitor("print-job-34");
+            await printerCommandFiles.UnpinAsync(Path.Combine(printerCommandCacheDirectory, printerCommandPrintFileHash + ".gcode"));
+        }
+        confirmOctoPrintStart = false;
+        printerCommandFileName = "fila test.gcode";
+
+        using (var cancelledStartCancellation = new CancellationTokenSource())
+        using (var cancelledStartDocument = JsonDocument.Parse(startPrintJson.Replace("printer-start-print", "printer-start-cancelled-after-upload", StringComparison.Ordinal)
+            .Replace("print-job-33", "print-job-35", StringComparison.Ordinal)))
+        using (var cancelledStartCommands = new AgentPrinterCommandHandler(printerCommandCloud, printerCommandOperations,
+            printerCommandManager, printerCommandFiles, octoPrintStartConfirmationTimeout: TimeSpan.FromSeconds(1),
+            octoPrintStartConfirmationPollInterval: TimeSpan.FromMilliseconds(1)))
+        {
+            cancelOctoPrintAfterUpload = cancelledStartCancellation;
+            var cancelledStart = await cancelledStartCommands.TryDispatchPendingAsync(credentials, cancelledStartDocument.RootElement,
+                cancelledStartCancellation.Token);
+            var cancelledResult = cancelledStart.Result!.Value;
+            Check(cancelledResult.GetProperty("success").GetBoolean() &&
+                cancelledResult.GetProperty("result").GetProperty("startConfirmation").GetString() == "unconfirmed" &&
+                !printerCommandOperations.ListPendingProductionJobMonitors().Any(monitor => monitor.PrintJobId == "print-job-35"),
+                "cancelamento durante espera apos upload OctoPrint preserva inicio incerto sem reenvio ou monitor terminal");
+            await printerCommandFiles.UnpinAsync(Path.Combine(printerCommandCacheDirectory, printerCommandPrintFileHash + ".gcode"));
+        }
+
+        const string bambuPrinterJson = "\"printer\":{\"protocol\":\"bambu\",\"connectionType\":\"network\",\"name\":\"Bambu fixture\",\"ip\":\"10.70.0.91\",\"port\":8883,\"serial\":\"BAMBU-COMMAND-001\"}";
+        await DispatchPrinterCommand("{\"command\":{\"id\":\"bambu-connect-fixture\",\"type\":\"connect_printer\",\"payload\":{" + bambuPrinterJson + ",\"options\":{\"accessCode\":\"BAMBU-TEST-CODE\"}}}}");
+        var bambuStartJson = "{\"command\":{\"id\":\"bambu-start-fixture\",\"type\":\"start_print\",\"payload\":{\"agentPrinterId\":\"bambu-printer\",\"printJobId\":\"bambu-job-fixture\"," + bambuPrinterJson + ",\"job\":{\"id\":\"bambu-job-fixture\",\"validationStatus\":\"validated\",\"printFile\":{\"name\":\"fixture.gcode.3mf\",\"format\":\"3mf\",\"slicingArtifactStorageKey\":\"fixture-artifact\",\"storageKey\":\"tenant/storage/bambu/fixture\",\"hash\":\"" + printerCommandPrintFileHash + "\",\"sizeBytes\":" + printerCommandPrintFileBytes.Length + "}}}}}";
+        var bambuUploadsBefore = bambuUploader.Uploads.Count;
+        var bambuStartCommand = await DispatchPrinterCommand(bambuStartJson);
+        var bambuCommandResult = bambuStartCommand.Result!.Value.GetProperty("result");
+        var bambuCachedPath = Path.Combine(printerCommandCacheDirectory, printerCommandPrintFileHash + ".3mf");
+        Check(bambuStartCommand.Result.Value.GetProperty("success").GetBoolean() &&
+            !bambuCommandResult.GetProperty("started").GetBoolean() && bambuCommandResult.GetProperty("startConfirmation").GetString() == "unconfirmed" &&
+            File.Exists(bambuCachedPath + ".pin") &&
+            !printerCommandOperations.ListPendingProductionJobMonitors().Any(monitor => monitor.PrintJobId == "bambu-job-fixture"),
+            "inicio Bambu sem confirmacao permanece incerto com arquivo fixado e sem monitor que conclua job anterior");
+        await DispatchPrinterCommand(bambuStartJson);
+        Check(bambuUploader.Uploads.Count == bambuUploadsBefore + 1,
+            "comando Bambu incerto duplicado nao reenvia arquivo nem ordem fisica");
+        using (var reopenedOperations = new AgentLocalOperationsStore(Path.Combine(printerCommandDirectory, "operations.sqlite")))
+        {
+            var persistedUnconfirmed = reopenedOperations.Begin(new AgentCommand("bambu-start-fixture", "start_print"));
+            Check(persistedUnconfirmed.Status == "completed" &&
+                persistedUnconfirmed.Result?.GetProperty("result").GetProperty("startConfirmation").GetString() == "unconfirmed" &&
+                !reopenedOperations.ListPendingProductionJobMonitors().Any(monitor => monitor.PrintJobId == "bambu-job-fixture") &&
+                File.Exists(bambuCachedPath + ".pin"),
+                "reinicio preserva resultado Bambu incerto e nao cria monitor ou reenvio");
+        }
+        var transportBambuClient = printerCommandMqttFactory.Clients.Last();
+        transportBambuClient.StartPublishError = new IOException("MQTT acknowledgment lost after delivery");
+        var lostBambuStartJson = bambuStartJson.Replace("bambu-start-fixture", "bambu-start-response-lost", StringComparison.Ordinal)
+            .Replace("bambu-job-fixture", "bambu-job-response-lost", StringComparison.Ordinal);
+        var lostBambuStart = await DispatchPrinterCommand(lostBambuStartJson);
+        Check(lostBambuStart.Result!.Value.GetProperty("success").GetBoolean() &&
+            lostBambuStart.Result.Value.GetProperty("result").GetProperty("startConfirmation").GetString() == "unconfirmed" &&
+            File.Exists(bambuCachedPath + ".pin") &&
+            !printerCommandOperations.ListPendingProductionJobMonitors().Any(monitor => monitor.PrintJobId == "bambu-job-response-lost"),
+            "perda de resposta MQTT preserva pin e resultado incerto sem monitor de conclusao");
+        var lostBambuPublishCount = transportBambuClient.Published.Count;
+        await DispatchPrinterCommand(lostBambuStartJson);
+        Check(transportBambuClient.Published.Count == lostBambuPublishCount,
+            "redelivery apos perda de resposta MQTT retorna resultado salvo sem repetir inicio");
+        transportBambuClient.StartPublishError = null;
+        using (var shutdownCancellation = new CancellationTokenSource())
+        {
+            transportBambuClient.OnStartPublish = shutdownCancellation.Cancel;
+            var shutdownStartJson = bambuStartJson.Replace("bambu-start-fixture", "bambu-start-shutdown", StringComparison.Ordinal)
+                .Replace("bambu-job-fixture", "bambu-job-shutdown", StringComparison.Ordinal);
+            using var shutdownDocument = JsonDocument.Parse(shutdownStartJson);
+            var shutdownStart = await printerCommands.TryDispatchPendingAsync(credentials, shutdownDocument.RootElement, shutdownCancellation.Token);
+            using var reopenedOperations = new AgentLocalOperationsStore(Path.Combine(printerCommandDirectory, "operations.sqlite"));
+            var persistedShutdown = reopenedOperations.Begin(new AgentCommand("bambu-start-shutdown", "start_print"));
+            Check(shutdownCancellation.IsCancellationRequested && shutdownStart.Result!.Value.GetProperty("success").GetBoolean() &&
+                persistedShutdown.Result?.GetProperty("result").GetProperty("startConfirmation").GetString() == "unconfirmed" &&
+                reopenedOperations.ListPendingCompletions().Any(item => item.CommandId == "bambu-start-shutdown") &&
+                File.Exists(bambuCachedPath + ".pin"),
+                "shutdown apos envio MQTT persiste incerteza e pin com conclusao na outbox apesar do token cancelado");
+            transportBambuClient.OnStartPublish = null;
+            var shutdownPublishCount = transportBambuClient.Published.Count;
+            await DispatchPrinterCommand(shutdownStartJson);
+            Check(transportBambuClient.Published.Count == shutdownPublishCount &&
+                !printerCommandOperations.ListPendingCompletions().Any(item => item.CommandId == "bambu-start-shutdown"),
+                "apos shutdown entrega conclusao persistida sem repetir comando fisico");
+        }
+        await printerCommandManager.DisconnectAsync(new AgentPrinterDescriptor("bambu", "network", Ip: "10.70.0.91", Serial: "BAMBU-COMMAND-001"));
+
+        await printerCommandFiles.PinAsync(cachedPrintPath, "print-job-33", new PrinterPinMetadata(Protocol: "octoprint", Ip: "10.70.0.90", Port: 5000));
+        printerCommandFileName = "different-octoprint-file.gcode";
         printerCommandState = "Finished";
+        for (var attempt = 0; attempt < 200 && printerCommandOperations.ListPendingProductionJobMonitors().Any(item => item.PrintJobId == "print-job-33"); attempt++)
+            await Task.Delay(10);
+        Check(printerCommandOperations.ListPendingProductionJobMonitors().Any(item => item.PrintJobId == "print-job-33") &&
+            File.Exists(cachedPrintPath + ".pin") &&
+            !printerCommandApiHandler.Requests.Any(request => request.Uri.AbsolutePath.EndsWith("/print-job-33/metrics", StringComparison.Ordinal)),
+            $"estado terminal OctoPrint de outro arquivo nao conclui o Production Job nem libera o cache (pending={string.Join(',', printerCommandOperations.ListPendingProductionJobMonitors().Select(item => item.PrintJobId))}; pin={File.Exists(cachedPrintPath + ".pin")}; metrics={string.Join(',', printerCommandApiHandler.Requests.Where(request => request.Uri.AbsolutePath.EndsWith("/metrics", StringComparison.Ordinal)).Select(request => request.Uri.AbsolutePath))})");
+
+        printerCommandFileName = verifiedOctoPrintFileName!;
         for (var attempt = 0; attempt < 1_000 && printerCommandOperations.ListPendingProductionJobMonitors().Count > 0; attempt++)
             await Task.Delay(10);
         var completionMetricRequests = printerCommandApiHandler.Requests
@@ -1482,11 +2853,35 @@ try
         Check(pendingProductionJobMonitorCount == 0 && !printPinRemains && completionMetricRequests.Length == 2 && startPrintCompletionMetric,
             $"monitor C# retoma Production Job salvo, detecta fim, envia métricas e libera cache pinado (pending={pendingProductionJobMonitorCount}, pin={printPinRemains}, metrics={completionMetricRequests.Length}, startMetric={startPrintCompletionMetric}; {string.Join(" | ", completionMetricRequests.Select(request => request.Uri.AbsolutePath + " " + request.Body))})");
 
+        printerCommandState = "Finished";
+        printerCommandOmitFileName = true;
+        var legacyOctoMonitor = new AgentProductionJobMonitor("print-job-legacy-octo", "legacy-octo-command",
+            resumedMonitorPrinter, DateTimeOffset.UtcNow.AddMinutes(-1));
+        printerCommandOperations.QueueProductionJobMonitor(legacyOctoMonitor);
+        var legacyOctoMonitorService = new ProductionJobMonitorService(printerCommandCloud, printerCommandOperations,
+            printerCommandManager, printerCommandFiles, pollInterval: TimeSpan.FromMilliseconds(1),
+            stablePollInterval: TimeSpan.FromMilliseconds(1), maxPolls: 1);
+        using var legacyOctoMonitorCancellation = new CancellationTokenSource();
+        var jobStatusRequestCountBeforeLegacyPoll = printerCommandDeviceHandler.Requests.Count(request => request.Uri.AbsolutePath == "/api/job");
+        legacyOctoMonitorService.Start(credentials, legacyOctoMonitor, legacyOctoMonitorCancellation.Token);
+        for (var attempt = 0; attempt < 100 && printerCommandDeviceHandler.Requests.Count(request => request.Uri.AbsolutePath == "/api/job") == jobStatusRequestCountBeforeLegacyPoll; attempt++)
+            await Task.Delay(10);
+        legacyOctoMonitorCancellation.Cancel();
+        await legacyOctoMonitorService.StopAsync();
+        Check(printerCommandDeviceHandler.Requests.Count(request => request.Uri.AbsolutePath == "/api/job") > jobStatusRequestCountBeforeLegacyPoll &&
+            printerCommandOperations.ListPendingProductionJobMonitors().Any(item => item.PrintJobId == "print-job-legacy-octo") &&
+            !printerCommandApiHandler.Requests.Any(request => request.Uri.AbsolutePath.EndsWith("/print-job-legacy-octo/metrics", StringComparison.Ordinal)),
+            "monitor OctoPrint legado sem arquivo permanece pendente quando status terminal omite identidade");
+        printerCommandOperations.AcknowledgeProductionJobMonitor("print-job-legacy-octo");
+        printerCommandOmitFileName = false;
+
+        printerCommandFileName = "retry.gcode";
         printerCommandState = "Printing";
         var retryMonitor = new ProductionJobMonitorService(printerCommandCloud, printerCommandOperations,
             printerCommandManager, printerCommandFiles, pollInterval: TimeSpan.FromMilliseconds(20),
             stablePollInterval: TimeSpan.FromMilliseconds(20), maxPolls: 1, retryInterval: TimeSpan.FromMilliseconds(30));
-        var retryItem = new AgentProductionJobMonitor("print-job-retry", "retry-command", resumedMonitorPrinter, DateTimeOffset.UtcNow);
+        var retryItem = new AgentProductionJobMonitor("print-job-retry", "retry-command", resumedMonitorPrinter, DateTimeOffset.UtcNow,
+            OctoPrintFileName: "retry.gcode");
         printerCommandOperations.QueueProductionJobMonitor(retryItem);
         retryMonitor.StartPending(credentials);
         await Task.Delay(100);
@@ -1580,6 +2975,8 @@ var pendingPollSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuati
 var pendingPollAfterModeSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var pendingPollAfterRealtimeEventSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var pendingPollCount = 0;
+var queuedFixture = 0;
+var queuedDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var runtimeMetricSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var runtimeEventSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var cloudPairSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1599,6 +2996,10 @@ HttpResponseMessage MarkPendingPoll()
     var count = Interlocked.Increment(ref pendingPollCount);
     if (count >= 2) pendingPollAfterModeSeen.TrySetResult();
     if (count >= 3) pendingPollAfterRealtimeEventSeen.TrySetResult();
+    var next = Interlocked.Increment(ref queuedFixture);
+    if (next == 101 || next == 102)
+        return JsonResponse($"{{\"command\":{{\"id\":\"queued-{next}\",\"type\":\"printer_status\",\"payload\":{{}}}}}}");
+    if (next == 103) queuedDrained.TrySetResult();
     return JsonResponse("{\"command\":null}");
 }
 HttpResponseMessage MarkRuntimeMetric()
@@ -1674,6 +3075,11 @@ using (var runtimeLoopCloud = new AgentCloudClient(new Uri("https://api.example.
     await pendingPollAfterModeSeen.Task.WaitAsync(TimeSpan.FromSeconds(1));
     runtimeLoopRealtime.NotifyCommandAvailable();
     await pendingPollAfterRealtimeEventSeen.Task.WaitAsync(TimeSpan.FromSeconds(1));
+    Interlocked.Exchange(ref queuedFixture, 100);
+    runtimeLoopRealtime.NotifyCommandAvailable();
+    await queuedDrained.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Check(runtimeLoopHandler.Requests.Count(request => request.Uri.AbsolutePath.EndsWith("/complete", StringComparison.Ordinal)) >= 2,
+        "realtime drena comandos acumulados sem esperar polling longo");
     for (var attempt = 0; attempt < 30 && !runtimeLoopStatus.Snapshot.CloudConnected; attempt++)
         await Task.Delay(10);
     var runtimeLoopHealth = await localPairingHttp.GetStringAsync($"http://127.0.0.1:{runtimeLoopPort}/healthz");
@@ -1773,6 +3179,76 @@ static async Task WriteWebSocketTextFrameAsync(Stream stream, string message, Ca
     frame[1] = checked((byte)payload.Length);
     payload.CopyTo(frame, 2);
     await stream.WriteAsync(frame, cancellationToken);
+}
+
+static async Task RunOrcaPlateTemperatureLiveAsync(string executable, string engineVersion, Action<bool, string> check)
+{
+    var root = Directory.CreateTempSubdirectory("fila-orca-plate-temperature-live-").FullName;
+    Console.WriteLine("Orca plate temperature live evidence: " + root);
+    const string mesh = "<mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"10\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"10\" z=\"0\"/><vertex x=\"0\" y=\"0\" z=\"10\"/></vertices><triangles><triangle v1=\"0\" v2=\"2\" v3=\"1\"/><triangle v1=\"0\" v2=\"1\" v3=\"3\"/><triangle v1=\"0\" v2=\"3\" v3=\"2\"/><triangle v1=\"1\" v2=\"2\" v3=\"3\"/></triangles></mesh>";
+    string Model(string resources, string build) =>
+        $"<model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><metadata name=\"Application\">OrcaSlicer-{engineVersion}</metadata><metadata name=\"BambuStudio:3mfVersion\">1</metadata><resources>{resources}</resources><build>{build}</build></model>";
+    static void Package(string path, string model, string? project = null, string? plates = null)
+    {
+        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        var entries = new Dictionary<string, string>
+        {
+            ["[Content_Types].xml"] = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/><Default Extension=\"config\" ContentType=\"application/xml\"/></Types>",
+            ["_rels/.rels"] = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>",
+            ["3D/3dmodel.model"] = model
+        };
+        if (project is not null) entries["Metadata/project_settings.config"] = project;
+        if (plates is not null) entries["Metadata/model_settings.config"] = plates;
+        foreach (var (name, value) in entries)
+        {
+            using var writer = new StreamWriter(archive.CreateEntry(name).Open());
+            writer.Write(value);
+        }
+    }
+    var seed = Path.Combine(root, "seed.3mf");
+    Package(seed, Model("<object id=\"1\" type=\"model\">" + mesh + "</object>", "<item objectid=\"1\"/>")
+        .Replace("<metadata name=\"BambuStudio:3mfVersion\">1</metadata>", string.Empty, StringComparison.Ordinal)
+        .Replace($"<metadata name=\"Application\">OrcaSlicer-{engineVersion}</metadata>", string.Empty, StringComparison.Ordinal));
+    var service = new OrcaSlicerService();
+    var profile = OrcaSlicerService.ResolveOfficialProfile("Bambu Lab", "A1 mini", executable, engineVersion);
+    var seedArtifact = await service.SliceAsync(executable, seed, Path.Combine(root, "seed", "output.gcode.3mf"), profile,
+        exportGcode3mf: true, timeout: TimeSpan.FromMinutes(2));
+    Dictionary<string, JsonElement> settings;
+    using (var archive = ZipFile.OpenRead(seedArtifact.OutputPath))
+    using (var reader = new StreamReader(archive.GetEntry("Metadata/project_settings.config")!.Open()))
+        settings = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(await reader.ReadToEndAsync())!;
+    settings["curr_bed_type"] = JsonSerializer.SerializeToElement("Textured PEI Plate");
+    settings["textured_plate_temp"] = JsonSerializer.SerializeToElement(new[] { "60" });
+    settings["textured_plate_temp_initial_layer"] = JsonSerializer.SerializeToElement(new[] { "60" });
+    settings["cool_plate_temp"] = JsonSerializer.SerializeToElement(new[] { "35" });
+    settings["cool_plate_temp_initial_layer"] = JsonSerializer.SerializeToElement(new[] { "35" });
+    // Orca 2.4.2 PartPlateList uses bed width * (1 + 1/5) for the next plate's origin: 180 * 1.2 = 216.
+    var model = Model("<object id=\"1\" type=\"model\">" + mesh + "</object><object id=\"2\" type=\"model\">" + mesh + "</object>",
+        "<item objectid=\"1\" transform=\"1 0 0 0 1 0 0 0 1 50 50 0\" printable=\"1\"/><item objectid=\"2\" transform=\"1 0 0 0 1 0 0 0 1 266 50 0\" printable=\"1\"/>");
+    var plates = "<config><object id=\"1\"><metadata key=\"extruder\" value=\"1\"/></object><object id=\"2\"><metadata key=\"extruder\" value=\"1\"/></object>" +
+        "<plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"bed_type\" value=\"Cool Plate\"/><model_instance><metadata key=\"object_id\" value=\"1\"/><metadata key=\"instance_id\" value=\"0\"/></model_instance></plate>" +
+        "<plate><metadata key=\"plater_id\" value=\"2\"/><metadata key=\"bed_type\" value=\"Default Plate\"/><model_instance><metadata key=\"object_id\" value=\"2\"/><metadata key=\"instance_id\" value=\"0\"/></model_instance></plate></config>";
+    var input = Path.Combine(root, "two-plates.3mf");
+    Package(input, model, JsonSerializer.Serialize(settings), plates);
+    foreach (var (plate, temperature) in new[] { (1, 35), (2, 60) })
+    {
+        var recipe = new OrcaPrintRecipe(null, null, null, temperature, null, null, null, null, plate);
+        check(Orca3mfRecipeConflictChecker.FindConflicts(input, recipe).Count == 0,
+            $"Orca real preflight aceita placa {plate} com mesa {temperature}");
+        check(Orca3mfRecipeConflictChecker.FindConflicts(input, recipe with { BedTemperature = temperature == 35 ? 60 : 35 })
+            .Any(conflict => conflict.Parameter == "bedTemperature"), $"Orca real preflight rejeita receita da outra placa {plate}");
+        var output = Path.Combine(root, "plate-" + plate, "output.gcode.3mf");
+        var artifact = await service.SliceAsync(executable, input, output, profile, exportGcode3mf: true,
+            useEmbeddedProjectSettings: true, recipe: recipe, timeout: TimeSpan.FromMinutes(2));
+        using var archive = ZipFile.OpenRead(artifact.OutputPath);
+        using var reader = new StreamReader(archive.GetEntry($"Metadata/plate_{plate}.gcode")!.Open());
+        var gcode = await reader.ReadToEndAsync();
+        check(artifact.PlateIndex == plate && gcode.Split('\n').Any(line => line.Split(';', 2)[0].Trim() == $"M190 S{temperature}"),
+            $"Orca real placa {plate} emite espera de mesa {temperature} no G-code correspondente");
+        var metrics = await OrcaGcodeMetricsReader.ReadAsync(artifact.OutputPath, plateIndex: plate);
+        check(metrics.EstimatedPrintSeconds > 0 && metrics.EstimatedFilamentMillimeters > 0,
+            $"Orca real placa {plate} possui geometria fatiada e metricas positivas");
+    }
 }
 
 static async Task<int> RunOrcaLiveSmokeAsync(string executablePath, string? applicationBaseDirectory = null)
@@ -2010,10 +3486,12 @@ sealed class UnavailableDpapiTestProtector : IAgentDataProtector
     public byte[] Unprotect(byte[] protectedData) => throw new System.Security.Cryptography.CryptographicException("The data protection operation was unsuccessful because the user profile is not loaded.");
 }
 
-sealed class FakeOrcaProcessRunner(bool writeOutput, string engineVersion = "2.4.2") : IExternalProcessRunner
+sealed class FakeOrcaProcessRunner(bool writeOutput, string engineVersion = "2.4.2", bool multiplePlates = false,
+    string plateEntryName = "Metadata/plate_1.gcode", string? secondEngineVersion = null) : IExternalProcessRunner
 {
     public int InvocationCount { get; private set; }
     public bool? LastUseShellExecute { get; private set; }
+    public string[]? LastArguments { get; private set; }
     public bool RequirePinnedInput { get; init; }
     public bool SourceWasPinnedDuringSlice { get; private set; }
     public string? LastOutputDirectory { get; private set; }
@@ -2023,6 +3501,7 @@ sealed class FakeOrcaProcessRunner(bool writeOutput, string engineVersion = "2.4
     {
         InvocationCount++;
         LastUseShellExecute = startInfo.UseShellExecute;
+        LastArguments = startInfo.ArgumentList.ToArray();
         SourceWasPinnedDuringSlice = File.Exists(startInfo.ArgumentList[0] + ".pin");
         if (RequirePinnedInput && !SourceWasPinnedDuringSlice) throw new InvalidOperationException("O arquivo de origem não estava fixado durante o slicing.");
         if (writeOutput)
@@ -2041,11 +3520,21 @@ sealed class FakeOrcaProcessRunner(bool writeOutput, string engineVersion = "2.4
             {
                 await using var packageStream = File.Create(generatedPath);
                 using var package = new ZipArchive(packageStream, ZipArchiveMode.Create);
-                var entry = package.CreateEntry("Metadata/plate_1.gcode");
-                await using var entryStream = entry.Open();
-                await entryStream.WriteAsync(Encoding.UTF8.GetBytes(generatedGcode), cancellationToken);
+                var entry = package.CreateEntry(plateEntryName);
+                await using (var entryStream = entry.Open())
+                    await entryStream.WriteAsync(Encoding.UTF8.GetBytes(generatedGcode), cancellationToken);
+                if (multiplePlates)
+                {
+                    var secondEntry = package.CreateEntry("Metadata/plate_2.gcode");
+                    await using var secondEntryStream = secondEntry.Open();
+                    await secondEntryStream.WriteAsync(Encoding.UTF8.GetBytes($"; generated by OrcaSlicer {secondEngineVersion ?? engineVersion}\n; total estimated time: 2m\n; total filament used [g] = 9.5\nG28\n"), cancellationToken);
+                }
             }
-            else await File.WriteAllTextAsync(generatedPath, generatedGcode, cancellationToken);
+            else
+            {
+                await File.WriteAllTextAsync(generatedPath, generatedGcode, cancellationToken);
+                if (multiplePlates) await File.WriteAllTextAsync(Path.Combine(outputDirectory, "second-plate.gcode"), generatedGcode, cancellationToken);
+            }
             LastOutputSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(generatedPath, cancellationToken))).ToLowerInvariant();
         }
         return new OrcaProcessResult(0, "slice complete", string.Empty);
@@ -2169,20 +3658,23 @@ sealed class PrinterAdapterHttpHandler(Func<PrinterAdapterRequest, HttpResponseM
     }
 }
 
-sealed class FakeBambuMqttClientFactory(Exception? connectError = null, List<string>? events = null) : IBambuMqttClientFactory
+sealed class FakeBambuMqttClientFactory(Exception? connectError = null, List<string>? events = null, bool subscriptionAccepted = true) : IBambuMqttClientFactory
 {
     public List<FakeBambuMqttClient> Clients { get; } = [];
 
     public IBambuMqttClient Create()
     {
-        var client = new FakeBambuMqttClient(connectError, events);
+        var client = new FakeBambuMqttClient(connectError, events, subscriptionAccepted);
         Clients.Add(client);
         return client;
     }
 }
 
-sealed class FakeBambuMqttClient(Exception? connectError, List<string>? events) : IBambuMqttClient
+sealed class FakeBambuMqttClient(Exception? connectError, List<string>? events, bool subscriptionAccepted = true) : IBambuMqttClient
 {
+    public Exception? StartPublishError { get; set; }
+    public Action? OnStartPublish { get; set; }
+    public Action? OnPushAll { get; set; }
     public bool IsConnected { get; private set; }
     public bool Disposed { get; private set; }
     public BambuMqttConnectionOptions? Options { get; private set; }
@@ -2190,6 +3682,8 @@ sealed class FakeBambuMqttClient(Exception? connectError, List<string>? events) 
     public List<(string Topic, string Payload, int Qos)> Published { get; } = [];
     public event Action<BambuMqttMessage>? MessageReceived;
     public event Action? Disconnected;
+
+    public void Emit(string payload) => MessageReceived?.Invoke(new BambuMqttMessage($"device/{Options!.Serial}/report", Encoding.UTF8.GetBytes(payload)));
 
     public Task ConnectAsync(BambuMqttConnectionOptions options, CancellationToken cancellationToken = default)
     {
@@ -2200,11 +3694,11 @@ sealed class FakeBambuMqttClient(Exception? connectError, List<string>? events) 
         return Task.CompletedTask;
     }
 
-    public Task SubscribeAsync(string topic, int qos, CancellationToken cancellationToken = default)
+    public Task<bool> SubscribeAsync(string topic, int qos, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Subscriptions.Add((topic, qos));
-        return Task.CompletedTask;
+        return Task.FromResult(subscriptionAccepted);
     }
 
     public Task PublishAsync(string topic, string payload, int qos, CancellationToken cancellationToken = default)
@@ -2213,8 +3707,18 @@ sealed class FakeBambuMqttClient(Exception? connectError, List<string>? events) 
         Published.Add((topic, payload, qos));
         events?.Add("publish");
         using var document = JsonDocument.Parse(payload);
+        if (document.RootElement.TryGetProperty("print", out var print) &&
+            print.TryGetProperty("command", out var printCommand) && printCommand.GetString() == "project_file")
+        {
+            OnStartPublish?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (StartPublishError is not null) throw StartPublishError;
+        }
         if (document.RootElement.TryGetProperty("pushing", out var pushing) && pushing.TryGetProperty("command", out var command) && command.GetString() == "pushall")
         {
+            OnPushAll?.Invoke();
+            const string acknowledgment = "{\"print\":{\"command\":\"project_file\",\"result\":\"success\",\"gcode_state\":\"FINISH\"}}";
+            MessageReceived?.Invoke(new BambuMqttMessage($"device/{Options!.Serial}/report", Encoding.UTF8.GetBytes(acknowledgment)));
             const string status = "{\"print\":{\"gcode_state\":\"RUNNING\",\"mc_percent\":34,\"mc_remaining_time\":18,\"print_time\":72,\"filament_used_g\":4.2,\"filament_used_mm\":1340,\"layer_num\":12,\"total_layer_num\":90,\"nozzle_temper\":211,\"nozzle_target_temper\":220,\"bed_temper\":61,\"bed_target_temper\":65,\"subtask_name\":\"fixture.3mf\"}}";
             MessageReceived?.Invoke(new BambuMqttMessage($"device/{Options!.Serial}/report", Encoding.UTF8.GetBytes(status)));
         }

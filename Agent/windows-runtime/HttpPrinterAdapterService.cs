@@ -38,7 +38,8 @@ public sealed record HttpPrinterStatus(
     string? File,
     JsonElement Raw);
 
-public sealed record HttpPrinterCommandResult(bool Success, bool Uploaded = false, bool Started = false, string? File = null, JsonElement? Response = null);
+public sealed record HttpPrinterCommandResult(bool Success, bool Uploaded = false, bool Started = false, string? File = null, JsonElement? Response = null, string? StartConfirmation = null);
+public sealed record MoonrakerHistoryJob(string JobId, string FileName, string State, double PrintDuration, double FilamentMillimeters, double? EndTime);
 
 public sealed class HttpPrinterAdapterService(HttpClient? httpClient = null) : IDisposable
 {
@@ -119,31 +120,26 @@ public sealed class HttpPrinterAdapterService(HttpClient? httpClient = null) : I
         var file = RequirePrintFile(localPath, fileName);
         if (connection.Protocol == "octoprint")
         {
-            var form = new MultipartFormDataContent();
+            using var form = new MultipartFormDataContent();
             var fileContent = new StreamContent(OpenPrintFile(file.Path));
             form.Add(fileContent, "file", file.Name);
             form.Add(new StringContent("true"), "select");
             form.Add(new StringContent("true"), "print");
-            using var response = await SendAsync(HttpMethod.Post, connection.BaseUrl + "/api/files/local", connection.Protocol,
-                connection.ApiKey, null, null, form, null, UploadTimeout, cancellationToken);
-            return new HttpPrinterCommandResult(true, true, true, file.Name, await ReadOptionalJsonAsync(response, cancellationToken));
+            return await SendPrintStartAsync(connection, HttpMethod.Post, "/api/files/local", form, null, file.Name, cancellationToken);
         }
 
         if (connection.Protocol == "moonraker")
         {
-            var form = new MultipartFormDataContent();
+            using var form = new MultipartFormDataContent();
             form.Add(new StringContent("gcodes"), "root");
-            form.Add(new StringContent(file.Name), "path");
             form.Add(new StringContent("true"), "print");
             if (!string.IsNullOrWhiteSpace(checksum)) form.Add(new StringContent(checksum), "checksum");
             form.Add(new StreamContent(OpenPrintFile(file.Path)), "file", file.Name);
-            using var response = await SendAsync(HttpMethod.Post, connection.BaseUrl + "/server/files/upload", connection.Protocol,
-                connection.ApiKey, null, null, form, null, UploadTimeout, cancellationToken);
-            return new HttpPrinterCommandResult(true, true, true, file.Name, await ReadOptionalJsonAsync(response, cancellationToken));
+            return await SendPrintStartAsync(connection, HttpMethod.Post, "/server/files/upload", form, null, file.Name, cancellationToken);
         }
 
         var bytes = await File.ReadAllBytesAsync(file.Path, cancellationToken);
-        var content = new ByteArrayContent(bytes);
+        using var content = new ByteArrayContent(bytes);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         content.Headers.ContentLength = bytes.LongLength;
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -152,9 +148,94 @@ public sealed class HttpPrinterAdapterService(HttpClient? httpClient = null) : I
             ["Overwrite"] = "?1"
         };
         var encodedName = Uri.EscapeDataString(file.Name);
-        using var prusaResponse = await SendAsync(HttpMethod.Put, connection.BaseUrl + "/api/v1/files/local/" + encodedName,
-            connection.Protocol, null, connection.Username, connection.Password, content, headers, UploadTimeout, cancellationToken);
-        return new HttpPrinterCommandResult(true, true, true, file.Name, await ReadOptionalJsonAsync(prusaResponse, cancellationToken));
+        return await SendPrintStartAsync(connection, HttpMethod.Put, "/api/v1/files/local/" + encodedName,
+            content, headers, file.Name, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<MoonrakerHistoryJob>> GetMoonrakerHistoryJobsAsync(HttpPrinterConnection connection,
+        string fileName, string? historyJobId = null, CancellationToken cancellationToken = default)
+    {
+        RequireConnection(connection);
+        if (connection.Protocol != "moonraker" || string.IsNullOrWhiteSpace(fileName))
+            throw new InvalidDataException("Consulta de historico exige identidade de arquivo Moonraker.");
+        if (!string.IsNullOrWhiteSpace(historyJobId))
+        {
+            using var response = await SendAsync(HttpMethod.Get, connection.BaseUrl + "/server/history/job?uid=" + Uri.EscapeDataString(historyJobId),
+                connection.Protocol, connection.ApiKey, null, null, null, null, RequestTimeout, cancellationToken);
+            var raw = await ReadJsonAsync(response, cancellationToken);
+            var job = ReadMoonrakerHistoryJob(GetPath(raw, "result", "job"));
+            if (job.JobId != historyJobId || job.FileName != fileName)
+                throw new InvalidDataException("Historico Moonraker diverge da identidade persistida.");
+            return [job];
+        }
+
+        // Scan the complete returned history before treating a filename as unique. A full
+        // page is never evidence of uniqueness; a bounded/inconsistent scan stays pending.
+        const int pageSize = 100;
+        const int maxPages = 100;
+        var matches = new List<MoonrakerHistoryJob>();
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+        for (var page = 0; page < maxPages; page++)
+        {
+            using var response = await SendAsync(HttpMethod.Get, connection.BaseUrl + $"/server/history/list?limit={pageSize}&start={page * pageSize}&order=asc",
+                connection.Protocol, connection.ApiKey, null, null, null, null, RequestTimeout, cancellationToken);
+            var raw = await ReadJsonAsync(response, cancellationToken);
+            var jobs = GetPath(raw, "result", "jobs");
+            var count = GetPath(raw, "result", "count");
+            if (jobs.ValueKind != JsonValueKind.Array || count.ValueKind != JsonValueKind.Number || !count.TryGetInt32(out var returned) ||
+                returned != jobs.GetArrayLength() || returned > pageSize)
+                throw new InvalidDataException("Resposta de historico Moonraker incompleta.");
+            foreach (var item in jobs.EnumerateArray())
+            {
+                var id = StringValue(GetPath(item, "job_id"));
+                var file = StringValue(GetPath(item, "filename"));
+                if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(file) || !seenIds.Add(id))
+                    throw new InvalidDataException("Identidade de historico Moonraker ausente ou instavel.");
+                if (file == fileName) matches.Add(ReadMoonrakerHistoryJob(item));
+                if (matches.Count > 1) return matches;
+            }
+            if (returned < pageSize) return matches;
+        }
+        throw new InvalidDataException("Historico Moonraker excede o limite seguro de consulta.");
+    }
+
+    private static MoonrakerHistoryJob ReadMoonrakerHistoryJob(JsonElement item)
+    {
+        var id = StringValue(GetPath(item, "job_id"));
+        var file = StringValue(GetPath(item, "filename"));
+        var state = StringValue(GetPath(item, "status"));
+        var duration = Number(GetPath(item, "print_duration"));
+        var filament = Number(GetPath(item, "filament_used"));
+        var started = Number(GetPath(item, "start_time"));
+        var end = GetPath(item, "end_time");
+        if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(file) || string.IsNullOrWhiteSpace(state) ||
+            duration is null or < 0 || filament is null or < 0 || started is null or < 0 ||
+            end.ValueKind != JsonValueKind.Null && (Number(end) is null or < 0))
+            throw new InvalidDataException("Registro de historico Moonraker incompleto.");
+        return new MoonrakerHistoryJob(id, file, state, duration.Value, filament.Value, Number(end));
+    }
+
+    private async Task<HttpPrinterCommandResult> SendPrintStartAsync(HttpPrinterConnection connection, HttpMethod method,
+        string path, HttpContent content, IReadOnlyDictionary<string, string>? headers, string fileName, CancellationToken cancellationToken)
+    {
+        // Cancellation before dispatch is safe; after dispatch the printer may already be running.
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            using var response = await SendAsync(method, connection.BaseUrl + path, connection.Protocol,
+                connection.ApiKey, connection.Username, connection.Password, content, headers, UploadTimeout, cancellationToken);
+            var body = await ReadOptionalJsonAsync(response, cancellationToken);
+            var started = connection.Protocol == "moonraker" && body is { ValueKind: JsonValueKind.Object } result &&
+                result.TryGetProperty("print_started", out var startedValue) && startedValue.ValueKind == JsonValueKind.True;
+            return new HttpPrinterCommandResult(true, true, started, fileName, body, started ? null : "unconfirmed");
+        }
+        catch (Exception error) when (error is OperationCanceledException or IOException or JsonException ||
+            error is HttpRequestException { StatusCode: null } ||
+            error is HttpRequestException { StatusCode: { } status } && ((int)status >= 500 || (int)status is >= 300 and < 400 or 408))
+        {
+            // A lost response cannot authorize a second physical start. Uploaded is unknown as well.
+            return new HttpPrinterCommandResult(true, File: fileName, StartConfirmation: "unconfirmed");
+        }
     }
 
     public Task<HttpPrinterCommandResult> PauseAsync(HttpPrinterConnection connection, CancellationToken cancellationToken = default) =>
@@ -213,7 +294,7 @@ public sealed class HttpPrinterAdapterService(HttpClient? httpClient = null) : I
         using var request = new HttpRequestMessage(method, uri) { Content = content };
         if (!string.IsNullOrWhiteSpace(apiKey))
         {
-            if (protocol == "moonraker") request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            if (protocol == "moonraker" && IsMoonrakerJwt(apiKey)) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
             else request.Headers.TryAddWithoutValidation("X-Api-Key", apiKey);
         }
         if (protocol == "prusalink")
@@ -236,11 +317,34 @@ public sealed class HttpPrinterAdapterService(HttpClient? httpClient = null) : I
         return response;
     }
 
+    private static bool IsMoonrakerJwt(string credential)
+    {
+        var segments = credential.Split('.');
+        if (segments.Length != 3 || segments.Any(segment => segment.Length == 0 ||
+            segment.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not '-' and not '_'))) return false;
+        try
+        {
+            var headerText = segments[0].Replace('-', '+').Replace('_', '/');
+            var payloadText = segments[1].Replace('-', '+').Replace('_', '/');
+            using var header = JsonDocument.Parse(Convert.FromBase64String(headerText.PadRight((headerText.Length + 3) / 4 * 4, '=')));
+            using var payload = JsonDocument.Parse(Convert.FromBase64String(payloadText.PadRight((payloadText.Length + 3) / 4 * 4, '=')));
+            // Select the transport header only; Moonraker remains responsible for token validation.
+            return header.RootElement.ValueKind == JsonValueKind.Object && payload.RootElement.ValueKind == JsonValueKind.Object &&
+                header.RootElement.TryGetProperty("alg", out var algorithm) && algorithm.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(algorithm.GetString());
+        }
+        catch (Exception error) when (error is FormatException or JsonException)
+        {
+            return false;
+        }
+    }
+
     private static HttpPrinterStatus NormalizeOctoPrint(JsonElement raw, NetworkPrinterDescriptor printer)
     {
-        var state = GetPath(raw, "state", "text");
+        var state = GetPath(raw, "state");
+        var stateText = StringValue(state) ?? StringValue(GetPath(state, "text"));
         return new HttpPrinterStatus(true, "octoprint", printer.Manufacturer, printer.Name ?? "OctoPrint", printer.Ip, printer.Port ?? 80,
-            StringValue(state) ?? "unknown", Number(GetPath(raw, "progress", "completion")), MinutesFromSeconds(GetPath(raw, "progress", "printTimeLeft")),
+            stateText ?? "unknown", Number(GetPath(raw, "progress", "completion")), MinutesFromSeconds(GetPath(raw, "progress", "printTimeLeft")),
             Number(GetPath(raw, "progress", "printTime")), Number(GetPath(raw, "job", "filamentUsed")), Number(GetPath(raw, "job", "filamentUsedMm")),
             Number(GetPath(raw, "temperature", "tool0", "actual")), Number(GetPath(raw, "temperature", "tool0", "target")),
             Number(GetPath(raw, "temperature", "bed", "actual")), Number(GetPath(raw, "temperature", "bed", "target")),
@@ -254,7 +358,7 @@ public sealed class HttpPrinterAdapterService(HttpClient? httpClient = null) : I
         var progress = Number(GetPath(display, "progress"));
         return new HttpPrinterStatus(true, "moonraker", printer.Manufacturer, printer.Name ?? "Moonraker / Klipper", printer.Ip, printer.Port ?? 7125,
             StringValue(GetPath(printStats, "state")) ?? "unknown", progress is null ? null : Math.Round(progress.Value * 100, MidpointRounding.AwayFromZero), null,
-            Number(GetPath(printStats, "print_duration")), Number(GetPath(printStats, "filament_used")), Number(GetPath(printStats, "filament_used_mm")),
+            Number(GetPath(printStats, "print_duration")), null, Number(GetPath(printStats, "filament_used")),
             Number(GetPath(raw, "result", "status", "extruder", "temperature")), Number(GetPath(raw, "result", "status", "extruder", "target")),
             Number(GetPath(raw, "result", "status", "heater_bed", "temperature")), Number(GetPath(raw, "result", "status", "heater_bed", "target")),
             StringValue(GetPath(printStats, "filename")), raw);

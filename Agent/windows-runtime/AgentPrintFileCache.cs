@@ -10,7 +10,7 @@ public sealed record CachedPrintFile(string StorageKey, string Hash, string Form
 public sealed record PrintFileCacheStats(int Files, long Bytes, int PinnedFiles, int TemporaryFiles);
 public sealed record PrinterPinMetadata(string? Protocol = null, string? ConnectionType = null, string? Name = null,
     string? Manufacturer = null, string? Model = null, string? Software = null, string? Ip = null, int? Port = null,
-    int? BaudRate = null, string? Serial = null, string? Firmware = null);
+    int? BaudRate = null, string? Serial = null, string? Firmware = null, double? NozzleMm = null);
 
 public sealed class AgentPrintFileCache
 {

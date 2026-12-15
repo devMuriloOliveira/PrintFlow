@@ -87,7 +87,7 @@ const normalizeStatus = (
     port:
       printer?.port,
     state:
-      printerState.text ||
+      (typeof printerState === 'string' ? printerState : printerState.text) ||
       'unknown',
     progress:
       payload?.progress
@@ -254,7 +254,7 @@ export const octoprintAdapter = {
   async startPrint(
     connection,
     job,
-    { signal } = {}
+    { signal, onDispatch } = {}
   ) {
     requireConnection(
       connection
@@ -264,6 +264,8 @@ export const octoprintAdapter = {
       getPrintFile(
         job
       )
+
+    signal?.throwIfAborted()
 
     const form =
       new FormData()
@@ -286,7 +288,11 @@ export const octoprintAdapter = {
       'true'
     )
 
-    const response =
+    let response
+    signal?.throwIfAborted()
+    try {
+      onDispatch?.()
+      response =
       await printerRequest('post',
         `${connection.baseUrl}/api/files/local`,
         form,
@@ -303,6 +309,18 @@ export const octoprintAdapter = {
           }
         }
       )
+    } catch (error) {
+      const status = Number(error?.response?.status || 0)
+      if (status >= 400 && status < 500 && status !== 408) throw error
+      // Once dispatched, a lost response cannot authorize another physical start.
+      return {
+        success: true,
+        uploaded: false,
+        started: false,
+        startConfirmation: 'unconfirmed',
+        file: printFile.name
+      }
+    }
 
     return {
       success:
@@ -310,7 +328,9 @@ export const octoprintAdapter = {
       uploaded:
         true,
       started:
-        true,
+        false,
+      startConfirmation:
+        'unconfirmed',
       file:
         printFile.name,
       response:
