@@ -29,6 +29,56 @@ internal static class AgentLegacyAssistedTransitionChecks
         }
         try
         {
+            var residual = Create(Path.Combine(root, "residual-wal"));
+            KillAt(residual.Root, "wal-committed");
+            Check(File.Exists(residual.Database + "-wal") && new FileInfo(residual.Database + "-wal").Length > 32,
+                "processo encerrado deixa WAL com transacao confirmada");
+            Refuses(() => AgentLegacyUpdatePreflight.RequireQuiescentDatabase(residual.Database),
+                "inspecao imutavel continua recusando WAL nao consolidado");
+            using (var transition = AgentLegacyAssistedTransition.Prepare(residual.Installation, residual.Data))
+            {
+                Check(AgentLegacyUpdatePreflight.RequireQuiescentDatabase(residual.Snapshot).SchemaVersion == 8,
+                    "snapshot apos parada inclui schema legado consolidado");
+                using var snapshot = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = new Uri(Path.GetFullPath(residual.Snapshot)).AbsoluteUri + "?immutable=1",
+                    Mode = SqliteOpenMode.ReadOnly, Pooling = false
+                }.ToString());
+                snapshot.Open();
+                using var query = snapshot.CreateCommand();
+                query.CommandText = "SELECT state_json FROM local_states WHERE entity_id='wal-sentinel';";
+                Check(query.ExecuteScalar()?.ToString() == "{\"committed\":true}",
+                    "backup SQLite preserva registro confirmado que estava somente no WAL");
+            }
+            Check(!AgentLegacyAssistedTransition.Recover(residual.Installation, residual.Data),
+                "reversao apos consolidacao WAL recupera instalacao legada");
+            using (var recovered = new SqliteConnection(new SqliteConnectionStringBuilder
+                   {
+                       DataSource = new Uri(Path.GetFullPath(residual.Database)).AbsoluteUri + "?immutable=1",
+                       Mode = SqliteOpenMode.ReadOnly, Pooling = false
+                   }.ToString()))
+            {
+                recovered.Open();
+                using var query = recovered.CreateCommand();
+                query.CommandText = "SELECT state_json FROM local_states WHERE entity_id='wal-sentinel';";
+                Check(query.ExecuteScalar()?.ToString() == "{\"committed\":true}",
+                    "banco recuperado conserva registro originalmente confirmado somente no WAL");
+            }
+            var busy = Create(Path.Combine(root, "busy-wal"));
+            using (var writer = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = busy.Database, Pooling = false }.ToString()))
+            {
+                writer.Open();
+                using var transaction = writer.BeginTransaction(deferred: false);
+                using var command = writer.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = "INSERT INTO local_states VALUES('fixture','busy-sentinel','{}','uncommitted');";
+                command.ExecuteNonQuery();
+                Refuses(() => AgentLegacyAssistedTransition.Prepare(busy.Installation, busy.Data),
+                    "writer SQLite ativo impede consolidacao e transicao");
+                Check(File.Exists(busy.LegacyHost) && !File.Exists(busy.Pending),
+                    "writer ativo conserva executavel e nao autoriza candidato");
+                Check(File.Exists(busy.Database + "-wal"), "falha por writer preserva WAL sob controle SQLite");
+            }
             foreach (var boundary in new[] { "before-retirement", "executables-retired", "candidate-guard-persisted", "candidate-validated", "activation-authorized" })
             {
                 var fixture = Create(Path.Combine(root, boundary));
@@ -166,6 +216,18 @@ internal static class AgentLegacyAssistedTransitionChecks
     public static void Hold(string root, string boundary)
     {
         var fixture = new Fixture(root);
+        if (boundary == "wal-committed")
+        {
+            using var database = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = fixture.Database, Pooling = false }.ToString());
+            database.Open();
+            using var query = database.CreateCommand();
+            query.CommandText = "PRAGMA wal_autocheckpoint=0; INSERT INTO local_states VALUES('fixture','wal-sentinel','{\"committed\":true}','before-stop');";
+            query.ExecuteNonQuery();
+            Console.WriteLine(boundary);
+            Console.Out.Flush();
+            Console.ReadLine();
+            throw new InvalidOperationException("O pai deve encerrar processo com WAL pendente.");
+        }
         void Checkpoint(string reached)
         {
             if (boundary != reached) return;

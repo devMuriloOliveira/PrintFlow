@@ -58,12 +58,17 @@ internal sealed class AgentLegacyAssistedTransition : IDisposable
         using var barrier = AgentLegacyStartupBarrier.Acquire(installation);
         barrier.VerifyBackup(archive);
         var databasePath = AgentLocalPaths.FromDataDirectory(data).Database;
-        _ = AgentLegacyUpdatePreflight.RequireQuiescentDatabase(databasePath);
         // Finish the snapshot before committing the first journal record. Until
         // that manifest exists no destructive operation is permitted.
+        // A forcibly stopped WAL runtime can leave committed pages in sidecars.
+        // With host startup excluded, let SQLite back up all committed pages and
+        // close its non-pooled connection before the strict immutable preflight.
+        // Never discard a WAL/SHM file manually; a busy database still refuses.
         var snapshot = new AgentUpdateDatabaseSnapshot(databasePath, Path.Combine(operation, "backup", "before.sqlite"));
         snapshot.Capture();
         if (!snapshot.Created) throw new InvalidDataException("Snapshot do banco legado ausente.");
+        _ = AgentLegacyUpdatePreflight.RequireQuiescentDatabase(databasePath);
+        _ = AgentLegacyUpdatePreflight.RequireQuiescentDatabase(Path.Combine(operation, "backup", "before.sqlite"));
         var journal = AgentLegacyTransitionJournal.Create(Path.Combine(operation, "journal"), installation,
             Path.Combine(operation, "evacuation"), Path.Combine(operation, "backup"), data);
         var transition = new AgentLegacyAssistedTransition(installation, data, operation, journal);
